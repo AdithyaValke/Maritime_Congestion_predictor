@@ -5,8 +5,10 @@ import importlib
 import json
 import logging
 import os
+import fcntl
 import re
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -65,6 +67,7 @@ class SnapshotFileManager:
         self.processed_dir = self.data_dir / "processed"
         self.manifest_path = self.data_dir / "manifest.json"
         self.checkpoint_path = self.data_dir / "checkpoint.json"
+        self.lock_path = self.data_dir / ".storage.lock"
         self.parquet_fallback = parquet_fallback
         self._io_lock = Lock()
         try:
@@ -191,6 +194,17 @@ class SnapshotFileManager:
         except (TypeError, ValueError) as exc:
             raise StorageError(f"Could not encode JSON for {path}: {exc}") from exc
         cls._atomic_write_bytes(path, encoded)
+
+    @contextmanager
+    def _process_lock(self):
+        """Serialize snapshot and checkpoint mutations across processes."""
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def _read_json(path: Path) -> Any:
@@ -499,7 +513,7 @@ class SnapshotFileManager:
             raise StorageError("Snapshot filename must be a plain .json filename")
         raw_path = self.history_dir / raw_name
 
-        with self._io_lock:
+        with self._io_lock, self._process_lock():
             manifest = self._load_manifest()
             for prior in manifest["snapshots"]:
                 if (
@@ -614,6 +628,7 @@ class SnapshotFileManager:
 
     def _write_checkpoint(self, metadata: Mapping[str, Any]) -> None:
         """Advance recovery state after snapshot metadata is committed."""
+        existing = self.read_checkpoint() or {}
         checkpoint = {
             "last_successful_snapshot_id": metadata["snapshot_id"],
             "last_successful_snapshot_timestamp": metadata["snapshot_timestamp"],
@@ -621,22 +636,47 @@ class SnapshotFileManager:
             "state": metadata.get("checkpoint", {}),
             "updated_at": self._now().isoformat(),
         }
+        if isinstance(existing.get("ports"), dict):
+            checkpoint["ports"] = existing["ports"]
         self._atomic_write_json(self.checkpoint_path, checkpoint)
 
     def update_checkpoint(
         self, snapshot_id: str, state: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
         """Persist additional crawl progress associated with a snapshot."""
-        checkpoint = self.read_checkpoint() or {}
-        checkpoint.update({
-            "active_snapshot_id": snapshot_id,
-            "state": dict(state or {}),
-            "updated_at": self._now().isoformat(),
-        })
-        self._atomic_write_json(self.checkpoint_path, checkpoint)
+        with self._io_lock, self._process_lock():
+            checkpoint = self.read_checkpoint() or {}
+            checkpoint.update({
+                "active_snapshot_id": snapshot_id,
+                "state": dict(state or {}),
+                "updated_at": self._now().isoformat(),
+            })
+            self._atomic_write_json(self.checkpoint_path, checkpoint)
         logger.info(
             "checkpoint_updated",
             extra={"snapshot_id": snapshot_id, "state": dict(state or {})},
+        )
+        return checkpoint
+
+    def update_port_checkpoint(
+        self, port: str, state: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Persist independent last-success/failure state for one port."""
+        normalized_port = str(port).strip().casefold()
+        if not normalized_port:
+            raise ValueError("port cannot be empty")
+        with self._io_lock, self._process_lock():
+            checkpoint = self.read_checkpoint() or {}
+            port_states = checkpoint.get("ports")
+            if not isinstance(port_states, dict):
+                port_states = {}
+            port_states[normalized_port] = dict(state)
+            checkpoint["ports"] = port_states
+            checkpoint["updated_at"] = self._now().isoformat()
+            self._atomic_write_json(self.checkpoint_path, checkpoint)
+        logger.info(
+            "port_checkpoint_updated",
+            extra={"port": normalized_port, "state": dict(state)},
         )
         return checkpoint
 

@@ -1,0 +1,22 @@
+{
+  "interval_seconds": 300,
+  "timeout_seconds": 15,
+  "retry_count": 3,
+  "retry_delay_seconds": 0.5,
+  "min_request_interval_seconds": 1.0,
+  "dashboard_refresh_seconds": 30,
+  "ports": {
+    "JNPT": {
+      "port_name": "JNPT",
+      "terminal_name": "JNPA public daily berthing report",
+      "url": "https://www.jnport.gov.in/page/daily-berthing-report/M2VlS0pwUXZ3akhSV0E0RDFUVlhxQT09",
+      "timezone": "Asia/Kolkata"
+    },
+    "Chennai": {
+      "port_name": "Chennai",
+      "terminal_name": "Chennai Port public schedule",
+      "url": "",
+      "timezone": "Asia/Kolkata"
+    }
+  }
+}

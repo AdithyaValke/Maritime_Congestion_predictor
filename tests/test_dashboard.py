@@ -39,7 +39,8 @@ class DashboardDataTests(unittest.TestCase):
             "Maritime Port Congestion Predictor",
             [element.value for element in app.title],
         )
-        self.assertEqual(len(app.tabs), 7)
+        self.assertEqual(len(app.tabs), 8)
+        self.assertIn("Live Monitoring", [tab.label for tab in app.tabs])
         self.assertFalse(any("error" in item.value.casefold() for item in app.error))
 
 

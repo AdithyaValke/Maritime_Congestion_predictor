@@ -20,6 +20,14 @@ Thumbs.db
 
 # Streamlit local secrets
 .streamlit/secrets.toml
+.env
+
+# Local operational logs and live process state
+logs/
+data/live_status/
+data/live_control/
+data/live_locks/
+data/.storage.lock
 
 # Generated storage outputs (keep the supplied sample/history JSON)
 data/processed/

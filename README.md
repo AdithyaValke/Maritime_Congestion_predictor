@@ -9,9 +9,12 @@ Chennai scraper classes, JSON and PyArrow Parquet storage, Pandas/NumPy
 analytics, a leakage-aware historical waiting-time baseline, evaluation
 helpers, and a Streamlit dashboard.
 
-The supplied JSON records and HTML fixtures are demonstration data. They do
-not establish a live connection to either port, an AIS feed, or authoritative
-ground truth.
+The supplied JSON records and HTML fixtures are demonstration data. JNPA's
+official Daily Berthing Report is configured as a live static-HTML source;
+Chennai remains unconfigured because the official vessel-position report found
+during review is distributed as PDF. Neither endpoint has been exercised by
+this project's live scraper, and no AIS feed or authoritative ground truth is
+included.
 
 ## Problem statement
 
@@ -81,6 +84,12 @@ the current scraper capability and is reported as such.
 │   └── analytics_formulas.md
 ├── evaluation/
 │   └── metrics.py
+├── live_engine/
+│   ├── config.py
+│   ├── live_collector.py
+│   └── scheduler.py
+├── config/
+│   └── live_sources.json
 ├── models/
 │   ├── port_terminal.py
 │   └── vessel.py
@@ -93,14 +102,15 @@ the current scraper capability and is reported as such.
 ├── tests/
 │   ├── fixtures/
 │   └── test_*.py
-├── app.py                       # Streamlit entry point
+├── app.py                       # Streamlit entry point, including Live Monitoring
 ├── main.py                      # sample CLI demonstration
 └── requirements.txt
 ```
 
 Runtime storage adds `data/manifest.json`, `data/checkpoint.json`,
 `data/processed/port=<port>/year=<year>/month=<month>/`, and uniquely named
-raw JSON files under `data/history/`.
+raw JSON files under `data/history/`. Live status is kept per port under
+`data/live_status/`; scheduler controls use `data/live_control/`.
 
 ## Technologies used
 
@@ -109,6 +119,8 @@ raw JSON files under `data/history/`.
 - Pandas and NumPy for data preparation and vectorized calculations
 - PyArrow for partitioned Parquet output
 - Streamlit and Matplotlib for the dashboard
+- Python standard-library threads, process locks, and file controls for the
+  independent scheduler (no extra scheduling dependency)
 - Python standard library for regex parsing, JSON, HTTP-independent models,
   atomic file replacement, logging, and tests
 
@@ -135,7 +147,10 @@ The dashboard starts with the included JSON dataset. Use **Data Management**
 to load it again, generate clearly marked synthetic test data, save a
 historical snapshot, download processed CSV data, or enter a public static
 schedule URL. Confirm the website's public access terms and `robots.txt` rules
-before scraping. No JNPT or Chennai website URL is preconfigured.
+before scraping. The **Live Monitoring** tab exposes manual collection and
+scheduler start/stop controls. Its scheduler runs in a detached process, so it
+continues when the dashboard browser closes, provided the host remains running.
+Restart the scheduler after changing its interval.
 
 Run the command-line demonstration (it prints reports, saves a snapshot, and
 opens Matplotlib charts):
@@ -149,6 +164,49 @@ Run tests:
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+Run the independent scheduler (immediate first collection, then every five
+minutes by default; each port has its own non-overlapping worker):
+
+```bash
+python -m live_engine.scheduler
+```
+
+Control commands:
+
+```bash
+python -m live_engine.scheduler --status
+python -m live_engine.scheduler --stop
+python -m live_engine.scheduler --once
+```
+
+## Live source setup
+
+`config/live_sources.json` is the central configuration. Copy `.env.example`
+to `.env` for local overrides; `.env` is ignored by Git. `JNPT_SCHEDULE_URL`
+and `CHENNAI_SCHEDULE_URL` override the configured URLs. Other settings include
+scrape interval, HTTP timeout/retries/backoff, request spacing, user agent,
+storage/log directories, and dashboard refresh interval. No credentials are
+currently required. Use credentialed sources only with explicit authorization.
+
+The configured JNPT URL is the official [JNPA Daily Berthing Report](https://www.jnport.gov.in/page/daily-berthing-report/M2VlS0pwUXZ3akhSV0E0RDFUVlhxQT09).
+Its public HTML currently provides terminal, berth, vessel, berthed-on time,
+and expected completion. These values are not ETA/ETD. IMO, MMSI, draft, and
+schedule fields remain missing when the report does not provide them. The
+scraper will refuse access if `robots.txt` disallows it; users must also
+confirm current website terms.
+
+The [Chennai Port Authority vessel-position report](https://chennaiport.gov.in/api/static/default/vessel_report/pos.pdf)
+is published as PDF. PDF parsing is unsupported, so Chennai is unconfigured by
+default and the dashboard marks it unavailable. Configure an authorized
+static-HTML URL or API only after verifying access and parser compatibility.
+
+Live snapshots carry source metadata (`kind=live`, port, URL, collection time)
+and each record includes `scraped_at` and `source_url`. Duplicate observations
+are filtered per port. Bundled and synthetic data remain separate from the
+live view. JSON and Parquet use the existing manifest/checkpoint store, with
+cross-process file locking. Per-port checkpoints retain last success/failure;
+structured rotating logs go to `logs/live_scraping.jsonl`.
 
 ## Dataset and normalized vessel-call schema
 
@@ -167,7 +225,9 @@ and Chennai. Each supplied record contains:
 | `berth` | Assigned berth label |
 
 The stable `Vessel.to_dict()` core has these ten keys and uses `None` for
-missing values. Scraper records add `terminal_name`. Analytics can also consume
+missing values. Scraper records add `terminal_name`, `scraped_at`, and
+`source_url` as optional provenance fields. The live source object is stored
+in snapshot metadata, not added to the legacy vessel dictionary. Analytics can also consume
 optional fields such as `waiting_time_hours`, `wait_observed_at`,
 `actual_berth_start`/`actual_berth_end`, and `berth_start`/`berth_end` when a
 source provides them. The supplied sample does not contain these explicit wait
@@ -217,6 +277,8 @@ not a future forecast.
 | Objective | Implementation |
 |---|---|
 | OOP scraping, shared HTTP, JNPT/Chennai polymorphism | `scrapers/port_scraper.py` |
+| Source configuration and environment overrides | `config/live_sources.json`, `.env.example`, `live_engine/config.py` |
+| Independent scheduling, controls, recovery and collection | `live_engine/scheduler.py`, `live_engine/live_collector.py` |
 | Identifier, draft, ETA and ETD extraction | `parser/regex_parser.py` |
 | Vessel validation and dictionary conversion | `models/vessel.py` |
 | Port/terminal capacity configuration | `models/port_terminal.py` |
@@ -232,9 +294,10 @@ not a future forecast.
 
 ## Limitations
 
-- No live schedule URL is verified or configured by default. The scraper has
-  been tested against local mock HTML only; live site parsing and ongoing site
-  compatibility have not been verified.
+- JNPA's Daily Berthing Report URL is configured, but live scraper execution
+  has not been performed. Its parser is tested with a local fixture reflecting
+  the observed columns. Markup may change. Chennai is unset because the
+  official vessel-position report observed during review is PDF.
 - No AIS integration is implemented.
 - MMSI validation checks nine-digit format only; it does not verify allocation
   or vessel identity. IMO validation checks its format and check digit, not an
@@ -262,8 +325,7 @@ not a future forecast.
   timestamps.
 - Collect verified wait labels, actual berth-on/berth-off times, terminal
   capacities, and historical snapshots at useful operational scale.
-- Add scheduled crawling, retry/backoff monitoring, and durable run-level
-  checkpoints for long-running multi-port jobs.
+- Add an authorized Chennai HTML/API source and monitor public report formats.
 - Compare the rolling baseline with chronological, walk-forward ML models only
   after sufficient labeled history is available.
 - Add schema versioning, data-quality summaries, and richer timezone handling

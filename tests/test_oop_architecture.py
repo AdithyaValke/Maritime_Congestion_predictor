@@ -121,7 +121,11 @@ class TerminalAndScraperTests(unittest.TestCase):
         self.assertEqual(first["imo"], "IMO 9876543")
         self.assertEqual(first["port"], "JNPT")
         self.assertEqual(first["terminal_name"], "Mock Terminal")
-        self.assertEqual(first["scheduled_arrival"], "2026-12-01 08:00:00")
+        self.assertEqual(
+            first["scheduled_arrival"], "2026-12-01T02:30:00+00:00"
+        )
+        self.assertTrue(first["scraped_at"].endswith("+00:00"))
+        self.assertEqual(first["source_url"], "https://mock.invalid/schedule")
         self.assertIsNone(records[1]["scheduled_arrival"])
         self.assertEqual(metrics["attempted_requests"], 2)
         self.assertEqual(metrics["crawl_success_rate"], 1.0)
@@ -135,6 +139,21 @@ class TerminalAndScraperTests(unittest.TestCase):
         self.assertEqual(records[0]["port"], "Chennai")
         self.assertEqual(records[0]["berth"], "B3")
         self.assertEqual(metrics["successful_requests"], 2)
+
+    def test_jnpa_daily_berthing_report_columns_map_to_actual_fields(self) -> None:
+        fixture = (
+            Path(__file__).parent / "fixtures" / "jnpa_daily_berthing.html"
+        ).read_text(encoding="utf-8")
+        scraper = JNPTScraper(
+            terminal=PortTerminal("JNPT", "JNPA report", 4),
+            source_timezone="Asia/Kolkata",
+        )
+        record = scraper.parse_vessels(fixture)[0]
+        self.assertEqual(record["terminal_name"], "NSFT")
+        self.assertEqual(record["berth"], "CB-01")
+        self.assertEqual(record["actual_berth_start"], "2026-12-01T11:06:00+00:00")
+        self.assertEqual(record["expected_completion"], "2026-12-02T03:45:00+00:00")
+        self.assertIsNone(record["scheduled_arrival"])
 
     def test_robots_disallow_is_respected(self) -> None:
         session = Mock(spec=requests.Session)
@@ -207,6 +226,31 @@ class TerminalAndScraperTests(unittest.TestCase):
             self.assertEqual(scraper.request_metrics["attempted_requests"], 2)
             self.assertEqual(scraper.request_metrics["successful_requests"], 1)
             self.assertEqual(scraper.request_metrics["failed_requests"], 1)
+        finally:
+            scraper.close()
+
+    def test_connection_timeout_uses_bounded_retry_and_counts_failures(self) -> None:
+        session = Mock(spec=requests.Session)
+        session.headers = {}
+        session.get.side_effect = [
+            self.mock_response(200, "User-agent: *\nAllow: /"),
+            requests.Timeout("first timeout"),
+            requests.Timeout("second timeout"),
+        ]
+        scraper = JNPTScraper(
+            terminal=PortTerminal(
+                "JNPT", "Mock Terminal", 4, "https://mock.invalid/schedule"
+            ),
+            session=session,
+            max_retries=1,
+            backoff_factor=0,
+            min_request_interval=0,
+        )
+        try:
+            with self.assertRaises(ScrapingError):
+                scraper.scrape()
+            self.assertEqual(scraper.request_metrics["attempted_requests"], 3)
+            self.assertEqual(scraper.request_metrics["failed_requests"], 2)
         finally:
             scraper.close()
 

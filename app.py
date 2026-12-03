@@ -6,6 +6,9 @@ Run with ``streamlit run app.py`` after installing ``requirements.txt``.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from typing import Any
 
 import pandas as pd
@@ -40,6 +43,9 @@ from evaluation.metrics import (
     wait_time_rmse,
 )
 from exceptions import ScrapingError, StorageError
+from live_engine.config import PROJECT_ROOT, load_config
+from live_engine.live_collector import LiveCollector
+from live_engine.scheduler import SchedulerService
 from storage.file_manager import SnapshotFileManager
 
 
@@ -418,6 +424,272 @@ def _visualizations(
             )
 
 
+def _launch_live_scheduler(interval_seconds: int) -> None:
+    """Launch the independent scheduler process without tying it to a rerun."""
+    environment = os.environ.copy()
+    environment["MARITIME_SCRAPE_INTERVAL_SECONDS"] = str(interval_seconds)
+    log_dir = load_config().log_dir
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with (log_dir / "scheduler_process.log").open("a", encoding="utf-8") as output:
+        subprocess.Popen(
+            [sys.executable, "-m", "live_engine.scheduler"],
+            cwd=PROJECT_ROOT,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+
+def _render_live_monitoring(
+    config: Any,
+    capacities: dict[str, int],
+    window: tuple[pd.Timestamp, pd.Timestamp] | None,
+) -> None:
+    """Render independent scheduler controls and live-only observations."""
+    collector = LiveCollector(config)
+    service = SchedulerService(config)
+    scheduler_status = service.status()
+    port_states = collector.read_status()
+
+    st.subheader("Live collection status")
+    st.caption(
+        "Live schedule observations are stored separately from the included and "
+        "synthetic demonstration datasets. A missing source or metric is shown "
+        "as unavailable, never as zero congestion."
+    )
+    status_columns = st.columns(2)
+    for column, (key, source) in zip(status_columns, config.sources.items()):
+        state = port_states.get(key, {})
+        with column:
+            st.markdown(f"#### {source.port}")
+            label = {
+                "success": "Live scrape succeeded",
+                "error": "Latest scrape failed",
+                "not_configured": "Source needs configuration",
+                "idle": "Configured, not yet scraped",
+            }.get(state.get("status"), "Status unavailable")
+            st.metric("Scraping status", label)
+            st.caption(f"Source: {source.endpoint or 'No URL configured'}")
+            st.caption(
+                "Last successful scrape: "
+                f"{state.get('last_success_at') or 'Unavailable'}"
+            )
+            st.caption(
+                "Next scheduled scrape: "
+                f"{state.get('next_scheduled_at') or 'Unavailable'}"
+            )
+            st.caption(
+                f"New records: {state.get('records_collected', 0)} · "
+                f"Failed HTTP requests: {state.get('failed_requests', 0)}"
+            )
+            if state.get("message"):
+                if state.get("status") == "error":
+                    st.error(state["message"])
+                elif state.get("status") == "not_configured":
+                    st.info(state["message"])
+
+    st.markdown("#### Scheduler controls")
+    st.caption(
+        f"Scheduler process: {'running' if scheduler_status['running'] else 'stopped'} · "
+        f"interval: {int(scheduler_status['interval_seconds'])} seconds · "
+        f"dashboard refresh: {config.dashboard_refresh_seconds} seconds"
+    )
+    interval = st.number_input(
+        "Scraping interval (seconds)", min_value=30, max_value=86400,
+        value=int(scheduler_status["interval_seconds"]), step=30,
+        key="live_scrape_interval",
+    )
+    controls = st.columns(2)
+    if controls[0].button(
+        "Start scheduled scraping", disabled=scheduler_status["running"],
+        key="start_live_scheduler",
+    ):
+        try:
+            _launch_live_scheduler(int(interval))
+            st.success("Scheduler process start requested.")
+            st.rerun()
+        except OSError as exc:
+            st.error(f"Could not start scheduler: {exc}")
+    if controls[1].button(
+        "Stop scheduled scraping", disabled=not scheduler_status["running"],
+        key="stop_live_scheduler",
+    ):
+        if service.request_stop():
+            st.success("Graceful scheduler shutdown requested.")
+            st.rerun()
+        else:
+            st.info("Scheduler is not running.")
+
+    manual_columns = st.columns(3)
+    manual_actions = (
+        ("Scrape JNPT now", "JNPT"),
+        ("Scrape Chennai now", "Chennai"),
+        ("Scrape both ports now", "both"),
+    )
+    for column, (label, target) in zip(manual_columns, manual_actions):
+        if column.button(label, key=f"manual_{target.casefold().replace(' ', '_')}"):
+            with st.spinner("Collecting configured public schedules…"):
+                try:
+                    results = (
+                        collector.collect_all() if target == "both"
+                        else {target.casefold(): collector.collect_port(target)}
+                    )
+                    st.session_state.live_manual_results = results
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Manual scrape could not complete: {exc}")
+    if st.button("Refresh live monitoring", key="refresh_live_monitoring"):
+        st.rerun()
+    if st.session_state.get("live_manual_results"):
+        st.json(st.session_state.live_manual_results)
+
+    live_snapshots: list[dict[str, Any]] = []
+    try:
+        live_snapshots = [
+            snapshot for snapshot in collector.storage.read_history()
+            if isinstance(snapshot.get("source"), dict)
+            and snapshot["source"].get("kind") == "live"
+        ]
+    except (StorageError, OSError) as exc:
+        st.error(f"Could not read live snapshots: {exc}")
+    live_rows = [
+        record
+        for snapshot in live_snapshots
+        for record in snapshot.get("records", [])
+        if isinstance(record, dict)
+    ]
+    st.markdown("#### Latest live vessel observations")
+    if not live_rows:
+        st.info("No live vessel records have been collected yet.")
+    else:
+        live_frame = pd.DataFrame(live_rows)
+        if "scraped_at" in live_frame:
+            live_frame = live_frame.sort_values("scraped_at", ascending=False)
+        display_columns = [
+            "vessel_name", "imo", "mmsi", "port", "terminal_name", "berth",
+            "draft", "scheduled_arrival", "scheduled_departure",
+            "actual_arrival", "actual_departure", "actual_berth_start",
+            "expected_completion", "scraped_at",
+        ]
+        display_columns = [col for col in display_columns if col in live_frame]
+        st.dataframe(
+            live_frame[display_columns].drop_duplicates(
+                subset=[col for col in display_columns if col != "scraped_at"],
+                keep="first",
+            ),
+            width="stretch", hide_index=True,
+        )
+
+        st.markdown("#### Port activity")
+        by_port = live_frame.groupby("port", dropna=False).size().rename(
+            "Stored live vessel observations"
+        )
+        st.dataframe(by_port.rename_axis("Port").reset_index(), hide_index=True)
+        st.markdown("#### Live congestion indicators")
+        live_analyzer = CongestionAnalyzer(
+            live_frame,
+            berth_capacities=capacities,
+            reporting_window=window,
+        )
+        live_occupancy = live_analyzer.calculate_berth_occupancy()
+        indicator_columns = st.columns(2)
+        for column, (key, source) in zip(indicator_columns, config.sources.items()):
+            details = live_occupancy["by_port"].get(source.port, {})
+            ratio = details.get("ratio_percent")
+            port_frame = live_frame[
+                live_frame["port"].astype(str) == source.port
+            ]
+            port_analyzer = CongestionAnalyzer(
+                port_frame,
+                berth_capacities={source.port: capacities[source.port]}
+                if source.port in capacities else {},
+                reporting_window=window,
+            )
+            severity_score = port_analyzer.calculate_congestion()
+            with column:
+                st.markdown(f"**{source.port}**")
+                st.metric(
+                    "Berth occupancy",
+                    f"{ratio:.1f}%" if ratio is not None else "Unavailable",
+                )
+                st.metric(
+                    "Congestion severity",
+                    (
+                        f"{port_analyzer.congestion_assessment['severity']} "
+                        f"({severity_score:.1f}/100)"
+                        if severity_score is not None else "Unavailable"
+                    ),
+                )
+                reason = details.get("reason") or port_analyzer.congestion_assessment.get(
+                    "reason"
+                )
+                if reason:
+                    st.caption(reason)
+        st.info(
+            "Historical congestion and waiting-time trends need timestamped "
+            "actual berth intervals and observed wait labels. The selected "
+            "reporting window and user-entered capacities are applied; missing "
+            "operational data is shown as unavailable."
+        )
+
+        if "actual_arrival" in live_frame:
+            arrivals = live_frame.dropna(subset=["actual_arrival"]).copy()
+            if not arrivals.empty:
+                arrivals["actual_arrival"] = pd.to_datetime(
+                    arrivals["actual_arrival"], utc=True, errors="coerce"
+                )
+                trend = arrivals.dropna(subset=["actual_arrival"]).groupby(
+                    pd.Grouper(key="actual_arrival", freq="D")
+                ).size()
+                st.markdown("#### Observed actual arrival trend")
+                st.line_chart(trend)
+            else:
+                st.caption("Actual-arrival trend unavailable from collected fields.")
+        st.markdown("#### Historical live collection volume")
+        history_frame = pd.DataFrame([
+            {
+                "snapshot_time": snapshot.get("snapshot_timestamp"),
+                "record_count": len(snapshot.get("records", [])),
+                "port": snapshot.get("source", {}).get("port", "Unknown"),
+            }
+            for snapshot in live_snapshots
+        ])
+        if not history_frame.empty:
+            history_frame["snapshot_time"] = pd.to_datetime(
+                history_frame["snapshot_time"], utc=True, errors="coerce"
+            )
+            st.line_chart(
+                history_frame.dropna(subset=["snapshot_time"]).set_index(
+                    "snapshot_time"
+                ).pivot_table(
+                    index="snapshot_time", columns="port", values="record_count",
+                    aggfunc="sum",
+                )
+            )
+        st.caption(
+            "These charts describe stored live observations; they are not AIS "
+            "coverage or a congestion forecast."
+        )
+
+
+def _live_monitoring(
+    capacities: dict[str, int],
+    window: tuple[pd.Timestamp, pd.Timestamp] | None,
+) -> None:
+    """Refresh live status independently without rerunning other dashboard tabs."""
+    config = load_config()
+    fragment = getattr(st, "fragment", None)
+    if fragment is not None:
+        fragment(run_every=config.dashboard_refresh_seconds)(
+            _render_live_monitoring
+        )(config, capacities, window)
+    else:
+        _render_live_monitoring(config, capacities, window)
+
+
 def _data_management(records: list[dict[str, Any]]) -> None:
     """Provide sample, synthetic, scraping, snapshot, and CSV actions."""
     st.subheader("Data management")
@@ -577,6 +849,7 @@ def main() -> None:
         "Evaluation",
         "Visualizations",
         "Data management",
+        "Live Monitoring",
     ])
 
     with tabs[0]:
@@ -638,6 +911,9 @@ def main() -> None:
 
     with tabs[6]:
         _data_management(records)
+
+    with tabs[7]:
+        _live_monitoring(capacities, window)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Configurable, robots-aware scrapers for public port schedule pages."""
 
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from io import StringIO
 import logging
 import re
@@ -12,13 +13,15 @@ from urllib.robotparser import RobotFileParser
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from exceptions import DataValidationError, ScrapingError
 from models.port_terminal import PortTerminal
 from models.vessel import Vessel
+from parser.regex_parser import MaritimeRegexParser
 
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("maritime.live")
 _USER_AGENT = "MaritimeCongestionPredictor/1.0"
 
 
@@ -38,6 +41,8 @@ class BasePortScraper(ABC):
         backoff_factor: float = 0.5,
         min_request_interval: float = 1.0,
         session: requests.Session | None = None,
+        user_agent: str = _USER_AGENT,
+        source_timezone: str = "Asia/Kolkata",
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -51,12 +56,20 @@ class BasePortScraper(ABC):
         self.backoff_factor = backoff_factor
         self.min_request_interval = min_request_interval
         self.session = session or requests.Session()
-        self.session.headers.update({"User-Agent": _USER_AGENT})
+        self.user_agent = user_agent
+        try:
+            self.source_timezone = ZoneInfo(source_timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Unknown source timezone: {source_timezone}") from exc
+        self.session.headers.update({"User-Agent": user_agent})
         self._attempted_requests = 0
         self._successful_requests = 0
         self._failed_requests = 0
         self._robots_cache: dict[str, RobotFileParser | None] = {}
         self._last_request_at = 0.0
+        self.parse_metrics: dict[str, int] = {
+            "rows_seen": 0, "valid_records": 0, "rejected_records": 0
+        }
 
     @property
     def request_metrics(self) -> dict[str, int | float]:
@@ -103,6 +116,17 @@ class BasePortScraper(ABC):
                 response = self.session.get(url, timeout=self.timeout)
                 status = response.status_code
                 accepted = 200 <= status < 300 or (robots_request and status == 404)
+                logger.info(
+                    "http_request_completed",
+                    extra={
+                        "event": "http_request_completed",
+                        "port": self.terminal.port_name,
+                        "source_url": url,
+                        "http_status": status,
+                        "request_attempt": attempt + 1,
+                        "status": "success" if accepted else "failed",
+                    },
+                )
                 if accepted:
                     self._successful_requests += 1
                     return response
@@ -113,6 +137,16 @@ class BasePortScraper(ABC):
                 self._failed_requests += 1
                 last_error = exc
                 status = getattr(getattr(exc, "response", None), "status_code", None)
+                logger.warning(
+                    "http_request_failed",
+                    extra={
+                        "event": "http_request_failed",
+                        "port": self.terminal.port_name,
+                        "source_url": url,
+                        "http_status": status,
+                        "request_attempt": attempt + 1,
+                    },
+                )
                 if status is not None and status < 500 and status != 429:
                     break
             except ScrapingError as exc:
@@ -155,7 +189,7 @@ class BasePortScraper(ABC):
                 parser.parse(response.text.splitlines())
                 self._robots_cache[origin] = parser
         parser = self._robots_cache[origin]
-        if parser is not None and not parser.can_fetch(_USER_AGENT, url):
+        if parser is not None and not parser.can_fetch(self.user_agent, url):
             logger.warning("robots.txt disallows schedule URL %s", url)
             raise ScrapingError(f"robots.txt disallows scraping {url}")
 
@@ -185,7 +219,12 @@ class BasePortScraper(ABC):
                 f"{self.terminal.terminal_name}"
             )
         html = self.fetch_page(target)
-        return self.parse_vessels(html)
+        scraped_at = datetime.now(timezone.utc).isoformat()
+        records = self.parse_vessels(html)
+        for record in records:
+            record["scraped_at"] = scraped_at
+            record["source_url"] = target
+        return records
 
     @staticmethod
     def _normalize_header(value: Any) -> str:
@@ -236,6 +275,7 @@ class BasePortScraper(ABC):
         rows: Iterable[list[str]],
         aliases: Mapping[str, tuple[str, ...]],
         terminal: PortTerminal,
+        source_timezone: ZoneInfo,
     ) -> list[dict[str, Any]]:
         """Normalize one table and validate output records against Vessel."""
         normalized_headers = [cls._normalize_header(header) for header in headers]
@@ -272,8 +312,9 @@ class BasePortScraper(ABC):
         def normalize_timestamp(value: str | None, field: str) -> str | None:
             if value is None:
                 return None
-            parsed = pd.to_datetime(value, errors="coerce")
-            if pd.isna(parsed):
+            try:
+                parsed = regex_parser.extract_eta(f"ETA: {value}")
+            except DataValidationError:
                 logger.warning(
                     "Invalid %s timestamp %r for %s; storing it as missing",
                     field,
@@ -281,31 +322,91 @@ class BasePortScraper(ABC):
                     terminal.port_name,
                 )
                 return None
-            return parsed.isoformat(sep=" ")
+            return parsed.isoformat() if parsed is not None else None
+
+        regex_parser = MaritimeRegexParser(default_timezone=source_timezone)
+
+        def normalize_identifier(value: str | None, field: str) -> str | None:
+            if value is None:
+                return None
+            label = "IMO" if field == "imo" else "MMSI"
+            prefix_pattern = (
+                rf"^{label}(?:\s*(?:number|no\.?))?\s*[:=#-]?\s*"
+            )
+            value = re.sub(
+                prefix_pattern, "", value, flags=re.IGNORECASE
+            )
+            parsed = (
+                regex_parser.extract_imo(f"{label}: {value}")
+                if field == "imo"
+                else regex_parser.extract_mmsi(f"{label}: {value}")
+            )
+            return parsed
+
+        def normalize_draft(value: str | None) -> float | None:
+            if value is None:
+                return None
+            return regex_parser.extract_draft(f"Draft: {value}")
+
+        def normalize_schedule(value: str | None, field: str) -> str | None:
+            if value is None:
+                return None
+            try:
+                parsed = (
+                    regex_parser.extract_eta(f"ETA: {value}")
+                    if field == "eta"
+                    else regex_parser.extract_etd(f"ETD: {value}")
+                )
+            except DataValidationError as exc:
+                logger.warning(
+                    "Invalid %s timestamp %r for %s: %s",
+                    field, value, terminal.port_name, exc,
+                )
+                return None
+            return parsed.isoformat() if parsed is not None else None
 
         records: list[dict[str, Any]] = []
+        current_terminal = terminal.terminal_name
         for row_number, row in enumerate(rows, start=2):
             if not any(value.strip() for value in row):
                 continue
-            record = {
-                "vessel_name": get_value(row, "vessel_name"),
-                "port": get_value(row, "port") or terminal.port_name,
-                "terminal_name": (
-                    get_value(row, "terminal_name") or terminal.terminal_name
-                ),
-                "imo": get_value(row, "imo"),
-                "mmsi": get_value(row, "mmsi"),
-                "berth": get_value(row, "berth"),
-                "draft": get_value(row, "draft"),
-                "scheduled_arrival": normalize_timestamp(
-                    get_value(row, "scheduled_arrival"), "scheduled arrival"
-                ),
-                "scheduled_departure": normalize_timestamp(
-                    get_value(row, "scheduled_departure"), "scheduled departure"
-                ),
-                "actual_arrival": None,
-                "actual_departure": None,
-            }
+            row_terminal = get_value(row, "terminal_name")
+            if row_terminal:
+                current_terminal = row_terminal
+            try:
+                record = {
+                    "vessel_name": get_value(row, "vessel_name"),
+                    "port": get_value(row, "port") or terminal.port_name,
+                    "terminal_name": current_terminal,
+                    "imo": normalize_identifier(get_value(row, "imo"), "imo"),
+                    "mmsi": normalize_identifier(get_value(row, "mmsi"), "mmsi"),
+                    "berth": get_value(row, "berth"),
+                    "draft": normalize_draft(get_value(row, "draft")),
+                    "scheduled_arrival": normalize_schedule(
+                        get_value(row, "scheduled_arrival"), "eta"
+                    ),
+                    "scheduled_departure": normalize_schedule(
+                        get_value(row, "scheduled_departure"), "etd"
+                    ),
+                    "actual_arrival": normalize_timestamp(
+                        get_value(row, "actual_arrival"), "actual arrival"
+                    ),
+                    "actual_departure": normalize_timestamp(
+                        get_value(row, "actual_departure"), "actual departure"
+                    ),
+                    "actual_berth_start": normalize_timestamp(
+                        get_value(row, "actual_berth_start"), "actual berth start"
+                    ),
+                    "expected_completion": normalize_timestamp(
+                        get_value(row, "expected_completion"), "expected completion"
+                    ),
+                }
+            except DataValidationError as exc:
+                logger.warning(
+                    "Skipping vessel row %d for %s due to invalid maritime data: %s",
+                    row_number, terminal.port_name, exc,
+                )
+                continue
             if not record["vessel_name"]:
                 logger.warning(
                     "Skipping vessel row %d for %s because its name is missing",
@@ -325,6 +426,11 @@ class BasePortScraper(ABC):
                 continue
             normalized = vessel.to_dict()
             normalized["terminal_name"] = record["terminal_name"]
+            for optional_field in (
+                "actual_berth_start", "expected_completion"
+            ):
+                if record[optional_field] is not None:
+                    normalized[optional_field] = record[optional_field]
             records.append(normalized)
 
         if not records:
@@ -343,7 +449,28 @@ class BasePortScraper(ABC):
                 in {self._normalize_header(header) for header in headers}
                 for alias in aliases["vessel_name"]
             ):
-                return self.build_records(headers, rows, aliases, self.terminal)
+                rows_seen = sum(
+                    any(value.strip() for value in row) for row in rows
+                )
+                try:
+                    records = self.build_records(
+                        headers, rows, aliases, self.terminal, self.source_timezone
+                    )
+                except ScrapingError:
+                    self.parse_metrics = {
+                        "rows_seen": rows_seen,
+                        "valid_records": 0,
+                        "rejected_records": rows_seen,
+                    }
+                    raise
+                self.parse_metrics = {
+                    "rows_seen": rows_seen,
+                    "valid_records": len(records),
+                    "rejected_records": max(
+                        0, rows_seen - len(records)
+                    ),
+                }
+                return records
         soup = BeautifulSoup(html, "html.parser")
         if soup.find("a", href=re.compile(r"\.pdf(?:$|[?#])", re.IGNORECASE)):
             detail = "The page links to a PDF schedule; PDF parsing is unsupported."
@@ -373,6 +500,8 @@ class JNPTScraper(BasePortScraper):
         backoff_factor: float = 0.5,
         min_request_interval: float = 1.0,
         session: requests.Session | None = None,
+        user_agent: str = _USER_AGENT,
+        source_timezone: str = "Asia/Kolkata",
     ) -> None:
         super().__init__(
             terminal or PortTerminal("JNPT", "JNPT Main Terminal", 4),
@@ -381,6 +510,8 @@ class JNPTScraper(BasePortScraper):
             backoff_factor,
             min_request_interval,
             session,
+            user_agent,
+            source_timezone,
         )
 
     def parse_vessels(self, html: str) -> list[dict[str, Any]]:
@@ -395,6 +526,10 @@ class JNPTScraper(BasePortScraper):
             "berth": ("berth", "berth no", "berth number"),
             "scheduled_arrival": ("eta", "scheduled arrival", "arrival time"),
             "scheduled_departure": ("etd", "scheduled departure", "departure time"),
+            "actual_arrival": ("actual arrival", "arrived at"),
+            "actual_departure": ("actual departure", "departed at"),
+            "actual_berth_start": ("berthed on", "berth start"),
+            "expected_completion": ("expected completion", "expected completion time"),
         }
         return self.parse_port_schedule(html, aliases)
 
@@ -410,6 +545,8 @@ class ChennaiScraper(BasePortScraper):
         backoff_factor: float = 0.5,
         min_request_interval: float = 1.0,
         session: requests.Session | None = None,
+        user_agent: str = _USER_AGENT,
+        source_timezone: str = "Asia/Kolkata",
     ) -> None:
         super().__init__(
             terminal or PortTerminal("Chennai", "Chennai Port Terminal", 3),
@@ -418,6 +555,8 @@ class ChennaiScraper(BasePortScraper):
             backoff_factor,
             min_request_interval,
             session,
+            user_agent,
+            source_timezone,
         )
 
     def parse_vessels(self, html: str) -> list[dict[str, Any]]:
@@ -432,5 +571,7 @@ class ChennaiScraper(BasePortScraper):
             "berth": ("allocated berth", "berth", "berth no"),
             "scheduled_arrival": ("arrival", "arrival time", "eta"),
             "scheduled_departure": ("departure", "departure time", "etd"),
+            "actual_arrival": ("actual arrival", "arrived at"),
+            "actual_departure": ("actual departure", "departed at"),
         }
         return self.parse_port_schedule(html, aliases)

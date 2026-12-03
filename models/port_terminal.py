@@ -12,7 +12,7 @@ class PortTerminal:
 
     port_name: str
     terminal_name: str
-    berth_capacity: int
+    berth_capacity: int | None
     endpoint: str | None = None
 
     def __post_init__(self) -> None:
@@ -21,11 +21,16 @@ class PortTerminal:
         if not isinstance(self.terminal_name, str) or not self.terminal_name.strip():
             raise DataValidationError("terminal_name cannot be empty")
         if (
-            isinstance(self.berth_capacity, bool)
-            or not isinstance(self.berth_capacity, int)
-            or self.berth_capacity <= 0
+            self.berth_capacity is not None
+            and (
+                isinstance(self.berth_capacity, bool)
+                or not isinstance(self.berth_capacity, int)
+                or self.berth_capacity <= 0
+            )
         ):
-            raise DataValidationError("berth_capacity must be a positive integer")
+            raise DataValidationError(
+                "berth_capacity must be a positive integer or None"
+            )
         if self.endpoint is not None and (
             not isinstance(self.endpoint, str) or not self.endpoint.strip()
         ):
@@ -43,15 +48,17 @@ class PortTerminal:
                 raise ValueError("port_name must be a non-empty string")
             if not isinstance(terminal_name, str) or not terminal_name.strip():
                 raise ValueError("terminal_name must be a non-empty string")
-            capacity = config["berth_capacity"]
-            if isinstance(capacity, bool):
-                raise ValueError("berth_capacity cannot be a boolean")
-            if isinstance(capacity, float) and not capacity.is_integer():
-                raise ValueError("berth_capacity must be a whole number")
+            capacity = config.get("berth_capacity")
+            if capacity is not None:
+                if isinstance(capacity, bool):
+                    raise ValueError("berth_capacity cannot be a boolean")
+                if isinstance(capacity, float) and not capacity.is_integer():
+                    raise ValueError("berth_capacity must be a whole number")
+                capacity = int(capacity)
             return cls(
                 port_name=port_name,
                 terminal_name=terminal_name,
-                berth_capacity=int(capacity),
+                berth_capacity=capacity,
                 endpoint=config.get("endpoint"),
             )
         except (KeyError, TypeError, ValueError) as exc:
