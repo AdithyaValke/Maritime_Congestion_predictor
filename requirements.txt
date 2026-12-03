@@ -1,0 +1,8 @@
+numpy>=2.0
+pandas>=2.2
+matplotlib>=3.8
+requests>=2.32
+beautifulsoup4>=4.12
+lxml>=5.3
+pyarrow>=18.0
+streamlit>=1.50
