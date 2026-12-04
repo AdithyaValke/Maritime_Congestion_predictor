@@ -38,8 +38,8 @@ available_berth_hours = configured berth capacity * reporting-window hours
 BOR_percent = occupied_berth_hours / available_berth_hours * 100
 ```
 
-`actual_berth_start` or `berth_start` is preferred for interval starts;
-`actual_arrival` is the legacy fallback. `actual_berth_end` or `berth_end` is
+`actual_berth_start` or `berth_start` is required for interval starts;
+`actual_arrival` does not establish berth occupancy. `actual_berth_end` or `berth_end` is
 preferred for ends; otherwise `actual_departure` is used. Ports without valid
 intervals or capacity remain unavailable. Over-capacity results are not
 clipped, so data/configuration problems remain visible.
@@ -82,11 +82,14 @@ time and further applies this as-of availability filter to each test row.
 
 ## Evaluation metrics
 
-1. **Crawl Success Rate** = successful fetches / total fetch attempts × 100.
-2. **Regex Extraction Precision** = correct extracted non-missing values /
-   labeled extracted non-missing values × 100. The caller must explicitly
-   confirm that ground-truth labels were manually verified. A verified null
-   label counts an extracted value as incorrect.
+1. **Crawl Success Rate** = successful HTTP fetches / total HTTP attempts ×
+   100. Counters include robots.txt checks and retries.
+2. **Regex Extraction Precision** for aligned row-list inputs = rows with both
+   IMO and ETA present and matching manually verified labels / total raw rows
+   × 100. The legacy field-mapping input instead compares correct extracted
+   non-missing values against labeled extracted non-missing values. The caller
+   must explicitly confirm manual verification; a verified null counts as an
+   incorrect extraction when the parser produced a value.
 3. **Average Turnaround Time** uses the ATT formula above.
 4. **Berth Occupancy Ratio** uses the interval formula above.
 5. **Wait-Time RMSE** = `sqrt(mean((predicted_wait - actual_wait) ** 2))` for
@@ -100,3 +103,22 @@ Each metric returns an unavailable result and reason if the necessary source
 data or labels are absent. The included sample JSON has no explicit waiting
 time/berth-start observations, and a BOR calculation still requires a caller
 supplied reporting window and berth capacities.
+
+## Recorded evaluation evidence
+
+These results reflect the project's recorded live run on 2026-12-03 and the
+included demonstration JSON. They are not a target-achievement assessment.
+
+| Metric | Current result | Source and evidence class |
+|---|---|---|
+| Crawl Success Rate | JNPA: 4 successful / 4 attempts = 100%. Chennai: 0 / 4 = 0% for its timed-out robots.txt requests. Keep the source runs separate; they occurred at different times. | Live request counters, including robots.txt and retries. |
+| Regex Extraction Precision | Unavailable; manually verified labels are missing. JNPA's 13 valid rows from 22 raw rows is extraction yield only, not precision. | No ground-truth source supplied. |
+| Average Turnaround Time | Live: unavailable because the verified JNPA observations lack both actual arrival and actual departure. Included demonstration JSON: 8.6 hours across 5 calls. | Live source plus `data/vessel_data.json` demonstration data. |
+| Berth Occupancy Ratio | Unavailable on live and included demonstration records. Actual berth intervals, configured capacity, and reporting-window inputs are not all available. Expected completion is not actual berth-end time. | No qualifying complete live or demonstration input set. |
+| Wait-Time RMSE | Unavailable; there are no aligned real wait predictions and observed wait labels. The included JSON also lacks wait labels. | No real wait ground truth; test values are formula checks only. |
+| Vectorization Speedup | 11.27× in the recorded 1,000,000-value, five-repeat run. | Synthetic microbenchmark measured on 2026-12-04; not live or application-wide performance. |
+
+JNPA live measurements are limited to the captured report observations and
+request counters. Historical snapshots preserve earlier collected data but do
+not provide additional ground truth. Fixture and mocked integration tests
+verify code paths only. The vectorization run is synthetic by design.

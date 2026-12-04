@@ -75,6 +75,16 @@ def prepare_dataframe(records: list[dict[str, Any]]) -> pd.DataFrame:
     return analyzer.df
 
 
+def filter_records_by_port(
+    records: list[dict[str, Any]], port: str | None
+) -> list[dict[str, Any]]:
+    """Filter one displayed dataset by port without modifying its history."""
+    if port is None:
+        return list(records)
+    return [record for record in records
+            if str(record.get("port", "")).casefold() == port.casefold()]
+
+
 def scrape_configured_port(
     port: str,
     terminal_name: str,

@@ -3,11 +3,13 @@
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from io import StringIO
+from io import BytesIO
 import logging
 import re
 import time
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin
 from urllib.robotparser import RobotFileParser
 
 import pandas as pd
@@ -166,7 +168,14 @@ class BasePortScraper(ABC):
                 time.sleep(delay)
 
         logger.error("Request to %s failed after retries: %s", url, last_error)
-        raise ScrapingError(f"Request failed for {url}: {last_error}") from last_error
+        if isinstance(last_error, requests.HTTPError):
+            status = getattr(getattr(last_error, "response", None), "status_code", None)
+            message = f"HTTP request failed for {url} (status {status}): {last_error}"
+        elif isinstance(last_error, ScrapingError):
+            message = f"HTTP request failed for {url}: {last_error}"
+        else:
+            message = f"Network request failed for {url}: {last_error}"
+        raise ScrapingError(message) from last_error
 
     @staticmethod
     def _origin(url: str) -> str:
@@ -180,7 +189,12 @@ class BasePortScraper(ABC):
         origin = self._origin(url)
         if origin not in self._robots_cache:
             robots_url = f"{origin}/robots.txt"
-            response = self._request(robots_url, robots_request=True)
+            try:
+                response = self._request(robots_url, robots_request=True)
+            except ScrapingError as exc:
+                raise ScrapingError(
+                    f"Robots check failed for {url}; could not retrieve {robots_url}: {exc}"
+                ) from exc
             if response.status_code == 404:
                 self._robots_cache[origin] = None
             else:
@@ -199,6 +213,10 @@ class BasePortScraper(ABC):
         self._check_robots(url)
         response = self._request(url)
         content_type = response.headers.get("Content-Type", "").casefold()
+        if not response.text.strip():
+            raise ScrapingError(
+                f"Empty response body for schedule URL {url} (HTTP {response.status_code})"
+            )
         if "pdf" in content_type or urlsplit(url).path.casefold().endswith(".pdf"):
             raise ScrapingError(
                 f"{url} publishes a PDF schedule; "
@@ -206,7 +224,7 @@ class BasePortScraper(ABC):
             )
         if "html" not in content_type and content_type:
             raise ScrapingError(
-                f"Unsupported schedule content type {content_type!r}; expected HTML"
+                f"Unexpected response content type {content_type!r} for {url}; expected HTML"
             )
         return response.text
 
@@ -224,6 +242,19 @@ class BasePortScraper(ABC):
         for record in records:
             record["scraped_at"] = scraped_at
             record["source_url"] = target
+            record.setdefault("source_name", self.terminal.terminal_name)
+            record.setdefault("observation_type", "scheduled")
+            record.setdefault("event_timestamp", record.get("actual_berth_start") or
+                              record.get("actual_arrival") or record.get("scheduled_arrival"))
+            record["field_observation_types"] = {
+                key: ("actual" if key.startswith("actual_") else "scheduled")
+                for key, value in record.items()
+                if value is not None and key in {
+                    "actual_arrival", "actual_departure", "actual_berth_start",
+                    "expected_completion", "scheduled_arrival", "scheduled_departure",
+                    "movement_time",
+                }
+            }
         return records
 
     @staticmethod
@@ -400,6 +431,16 @@ class BasePortScraper(ABC):
                     "expected_completion": normalize_timestamp(
                         get_value(row, "expected_completion"), "expected completion"
                     ),
+                    "movement_time": normalize_timestamp(get_value(row, "movement_time"), "movement time"),
+                    "from_berth": get_value(row, "from_berth"),
+                    "to_berth": get_value(row, "to_berth"),
+                    "movement_type": get_value(row, "movement_type"),
+                    "berthing_status": get_value(row, "berthing_status"),
+                    "voyage_number": get_value(row, "voyage_number"),
+                    "cargo": get_value(row, "cargo"),
+                    "preferred_berth": get_value(row, "preferred_berth"),
+                    "anchorage_arrival": normalize_timestamp(get_value(row, "anchorage_arrival"), "anchorage arrival"),
+                    "ready_time": normalize_timestamp(get_value(row, "ready_time"), "ready time"),
                 }
             except DataValidationError as exc:
                 logger.warning(
@@ -427,7 +468,10 @@ class BasePortScraper(ABC):
             normalized = vessel.to_dict()
             normalized["terminal_name"] = record["terminal_name"]
             for optional_field in (
-                "actual_berth_start", "expected_completion"
+                "actual_berth_start", "expected_completion", "movement_time",
+                "from_berth", "to_berth", "movement_type", "berthing_status",
+                "voyage_number", "cargo", "preferred_berth", "anchorage_arrival",
+                "ready_time", "berthing_status"
             ):
                 if record[optional_field] is not None:
                     normalized[optional_field] = record[optional_field]
@@ -479,8 +523,8 @@ class BasePortScraper(ABC):
         else:
             detail = "No static HTML vessel table was found."
         raise ScrapingError(
-            f"Could not parse {self.terminal.port_name} schedule. {detail} "
-            "Check whether the public page structure has changed."
+            f"Parsing failed for {self.terminal.port_name} schedule: {detail} "
+            "No recognized static vessel table was found; the source structure may have changed."
         )
 
     @abstractmethod
@@ -502,6 +546,7 @@ class JNPTScraper(BasePortScraper):
         session: requests.Session | None = None,
         user_agent: str = _USER_AGENT,
         source_timezone: str = "Asia/Kolkata",
+        status_report_endpoint: str | None = None,
     ) -> None:
         super().__init__(
             terminal or PortTerminal("JNPT", "JNPT Main Terminal", 4),
@@ -513,6 +558,69 @@ class JNPTScraper(BasePortScraper):
             user_agent,
             source_timezone,
         )
+        self.status_report_endpoint = status_report_endpoint
+
+    def scrape(self, url: str | None = None) -> list[dict[str, Any]]:
+        records = super().scrape(url)
+        if not self.status_report_endpoint:
+            return records
+        try:
+            html = self.fetch_page(self.status_report_endpoint)
+            soup = BeautifulSoup(html, "html.parser")
+            pdf_links = soup.find_all("a", href=re.compile(r"\.pdf(?:$|[?#])", re.I))
+            # The official landing page links other JNPA PDFs before the
+            # current status report. Select the specifically named report.
+            link = next((a for a in pdf_links
+                         if "daily_status" in str(a.get("href", "")).casefold()), None)
+            if link is None:
+                link = next((a for a in pdf_links
+                             if a.get_text(" ", strip=True).casefold() == "view"), None)
+            if link is None:
+                raise ScrapingError("JNPA status page contains no Daily Status PDF link")
+            pdf_url = urljoin(self.status_report_endpoint, str(link.get("href")))
+            self._check_robots(pdf_url)
+            response = self._request(pdf_url)
+            from pypdf import PdfReader
+            text = "\n".join(page.extract_text(extraction_mode="layout") or "" for page in PdfReader(BytesIO(response.content)).pages)
+            records.extend(self.parse_status_report(text, pdf_url))
+        except Exception as exc:
+            # The optional source does not invalidate the successful daily report.
+            logger.warning("JNPA status report unavailable: %s", exc)
+            self.status_report_error = str(exc)
+        return records
+
+    def parse_status_report(self, text: str, source_url: str) -> list[dict[str, Any]]:
+        """Parse the JNPA report's published seven-column text layout."""
+        normalized_text = self._normalize_header(text)
+        if not all(label in normalized_text for label in ("terminal", "berthno", "viano", "vesselname")):
+            raise ScrapingError("Unrecognized JNPA status report layout")
+        rows = []
+        for line in text.splitlines():
+            columns = [part.strip() for part in re.split(r"\s{2,}", line.strip()) if part.strip()]
+            if len(columns) < 7:
+                continue
+            terminal, berth, voyage, vessel, cargo = columns[:5]
+            berthed, completion = columns[-2:]
+            date_pattern = r"\d{1,2}[-/][A-Za-z0-9]{1,9}[-/]\d{2,4}\s+\d{1,2}:\d{2}"
+            if not re.fullmatch(date_pattern, berthed) or not re.fullmatch(date_pattern, completion):
+                continue
+            try:
+                vessel = Vessel.from_dict({"vessel_name": vessel, "berth": berth})
+                regex_parser = MaritimeRegexParser(default_timezone=self.source_timezone)
+                berthed_iso = regex_parser.extract_eta(f"ETA: {berthed}").isoformat()
+                completion_iso = regex_parser.extract_eta(f"ETA: {completion}").isoformat()
+            except (DataValidationError, AttributeError, TypeError, ValueError) as exc:
+                logger.warning("Skipping invalid JNPA status row: %s", exc)
+                continue
+            rows.append({"port": "JNPT", "terminal_name": terminal, "berth": berth,
+                         "voyage_number": voyage, "vessel_name": vessel.vessel_name, "cargo": cargo,
+                         "actual_berth_start": berthed_iso, "expected_completion": completion_iso,
+                         "source_url": source_url, "source_name": "JNPA Daily Status Report",
+                         "scraped_at": datetime.now(timezone.utc).isoformat(),
+                         "event_timestamp": berthed_iso, "observation_type": "actual/scheduled",
+                         "field_observation_types": {"actual_berth_start": "actual",
+                                                      "expected_completion": "scheduled"}})
+        return rows
 
     def parse_vessels(self, html: str) -> list[dict[str, Any]]:
         """Parse JNPT ETA/ETD, vessel, berth, and identifier headings."""
@@ -530,6 +638,8 @@ class JNPTScraper(BasePortScraper):
             "actual_departure": ("actual departure", "departed at"),
             "actual_berth_start": ("berthed on", "berth start"),
             "expected_completion": ("expected completion", "expected completion time"),
+            "voyage_number": ("via no", "voyage no", "voyage number"),
+            "cargo": ("cargo-commodity", "cargo commodity", "cargo"),
         }
         return self.parse_port_schedule(html, aliases)
 
@@ -573,5 +683,92 @@ class ChennaiScraper(BasePortScraper):
             "scheduled_departure": ("departure", "departure time", "etd"),
             "actual_arrival": ("actual arrival", "arrived at"),
             "actual_departure": ("actual departure", "departed at"),
+            "movement_time": ("movement time",),
+            "from_berth": ("from berth",),
+            "to_berth": ("to berth",),
+            "movement_type": ("movement type",),
+            "berthing_status": ("berthing status",),
+            "preferred_berth": ("preferred berth",),
+            "anchorage_arrival": ("anchorage arrival",),
+            "ready_time": ("ready time",),
         }
-        return self.parse_port_schedule(html, aliases)
+        try:
+            return self.parse_port_schedule(html, aliases)
+        except ScrapingError as exc:
+            soup = BeautifulSoup(html, "html.parser")
+            visible_text = soup.get_text(" ", strip=True)
+            scripts = [str(tag.get("src", "")) for tag in soup.find_all("script")]
+            has_app_bundle = any(
+                re.search(r"(?:^|/)(?:main|runtime|polyfills)\.[^/]+\.js$", src)
+                for src in scripts
+            )
+            if not soup.find("table") and len(visible_text) < 100 and has_app_bundle:
+                raise ScrapingError(
+                    "Parsing failed for Chennai schedule: the HTTP HTML response is a "
+                    "JavaScript application shell with no visible vessel schedule. "
+                    "The schedule data is not present in the static response."
+                ) from exc
+            raise
+
+    def parse_report_pdf(self, text: str, source_url: str,
+                         report_name: str = "Chennai Port PDF report") -> list[dict[str, Any]]:
+        """Parse labeled vessel fields from extracted Chennai PDF text.
+
+        Report layouts vary, so this intentionally accepts labeled records only
+        and leaves unrecognized/missing values as ``None``.
+        """
+        aliases = {
+            "vessel_name": ("vessel name", "ship name", "vessel"),
+            "movement_time": ("movement time",), "from_berth": ("from berth",),
+            "to_berth": ("to berth",), "movement_type": ("movement type",),
+            "berthing_status": ("berthing status", "status"),
+            "actual_arrival": ("actual arrival", "port arrival", "arrival at port"),
+            "actual_berth_start": ("berthed on", "actual berth start"),
+            "berth": ("berth", "allocated berth", "berth no"),
+            "draft": ("draft", "draft (m)"), "scheduled_departure": ("etd", "departure"),
+            "expected_completion": ("expected completion", "expected completion time"),
+            "preferred_berth": ("preferred berth",),
+            "anchorage_arrival": ("anchorage arrival",), "ready_time": ("ready time",),
+        }
+        records: list[dict[str, Any]] = []
+        for block in re.split(r"\n\s*\n", text):
+            values: dict[str, str] = {}
+            for line in block.splitlines():
+                match = re.match(r"\s*([^:]{2,50})\s*:\s*(.*?)\s*$", line)
+                if match:
+                    values[self._normalize_header(match.group(1))] = match.group(2)
+            record: dict[str, Any] = {field: None for field in aliases}
+            for field, field_aliases in aliases.items():
+                value = next((values[self._normalize_header(alias)]
+                              for alias in field_aliases
+                              if self._normalize_header(alias) in values), None)
+                if value:
+                    if field in {"movement_time", "actual_arrival", "actual_berth_start",
+                                 "scheduled_departure", "expected_completion",
+                                 "anchorage_arrival", "ready_time"}:
+                        value = re.sub(
+                            r"(?<=\d)-(?=[A-Za-z])|(?<=[A-Za-z])-(?=\d)",
+                            " ", value,
+                        )
+                    record[field] = value
+            if not record["vessel_name"]:
+                continue
+            try:
+                normalized = self.build_records(
+                    [*record], [[value or "" for value in record.values()]],
+                    {field: (field,) for field in record},
+                    self.terminal, self.source_timezone,
+                )[0]
+            except ScrapingError:
+                continue
+            normalized.update({"port": self.terminal.port_name,
+                           "terminal_name": self.terminal.terminal_name,
+                           "source_name": report_name, "source_url": source_url,
+                           "scraped_at": datetime.now(timezone.utc).isoformat(),
+                           "observation_type": "actual/scheduled",
+                           "event_timestamp": normalized.get("movement_time") or normalized.get("actual_berth_start") or normalized.get("actual_arrival"),
+                           "field_observation_types": {k: ("actual" if k in {"actual_arrival", "actual_berth_start"} else "scheduled")
+                                                       for k in ("movement_time", "actual_arrival", "actual_berth_start", "scheduled_departure", "expected_completion")
+                                                       if normalized.get(k)}})
+            records.append(normalized)
+        return records

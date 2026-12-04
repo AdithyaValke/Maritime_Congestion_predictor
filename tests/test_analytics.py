@@ -1,7 +1,9 @@
 """Formula, interval, leakage, and evaluation tests."""
 
 from datetime import datetime, timezone
+import json
 import math
+import tempfile
 import unittest
 
 import pandas as pd
@@ -13,6 +15,7 @@ from evaluation.metrics import (
     berth_occupancy_ratio,
     crawl_success_rate,
     evaluate_all,
+    load_verified_labels,
     regex_extraction_precision,
     vectorization_speedup,
     wait_time_rmse,
@@ -52,16 +55,19 @@ class CongestionAnalyticsTests(unittest.TestCase):
             {
                 "port": "JNPT", "berth": "B1",
                 "actual_arrival": "2026-12-01 00:00",
+                "actual_berth_start": "2026-12-01 00:00",
                 "actual_departure": "2026-12-01 04:00",
             },
             {
                 "port": "JNPT", "berth": "B1",
                 "actual_arrival": "2026-12-01 02:00",
+                "actual_berth_start": "2026-12-01 02:00",
                 "actual_departure": "2026-12-01 06:00",
             },
             {
                 "port": "JNPT", "berth": "B2",
                 "actual_arrival": "2026-11-30 23:00",
+                "actual_berth_start": "2026-11-30 23:00",
                 "actual_departure": "2026-12-01 05:00",
             },
         ]
@@ -82,11 +88,13 @@ class CongestionAnalyticsTests(unittest.TestCase):
             {
                 "port": "A", "berth": "A1",
                 "actual_arrival": "2026-01-01T00:00:00Z",
+                "actual_berth_start": "2026-01-01T00:00:00Z",
                 "actual_departure": "2026-01-01T04:00:00Z",
             },
             {
                 "port": "B", "berth": "B1",
                 "actual_arrival": "2026-01-01T00:00:00Z",
+                "actual_berth_start": "2026-01-01T00:00:00Z",
                 "actual_departure": "2026-01-01T02:00:00Z",
             },
         ]
@@ -99,6 +107,21 @@ class CongestionAnalyticsTests(unittest.TestCase):
         self.assertEqual(result["by_port"]["A"]["ratio_percent"], 25.0)
         self.assertEqual(result["by_port"]["B"]["ratio_percent"], 25.0)
         self.assertEqual(result["overall"], 25.0)
+
+    def test_same_berth_name_at_two_terminals_is_two_occupied_berths(self) -> None:
+        records = [
+            {"port": "P", "terminal_name": terminal, "berth": "B1",
+             "actual_berth_start": "2026-12-01T00:00:00Z",
+             "actual_berth_end": "2026-12-01T04:00:00Z"}
+            for terminal in ("North", "South")
+        ]
+        result = CongestionAnalyzer(
+            records, berth_capacities={"P": 2},
+            reporting_window=("2026-12-01T00:00:00Z", "2026-12-01T04:00:00Z"),
+        ).calculate_berth_occupancy()
+        self.assertEqual(result["overall"], 100.0)
+        self.assertEqual(result["by_port"]["P"]["berths_observed"], 2)
+        self.assertEqual(result["by_port"]["P"]["occupied_berth_hours"], 8.0)
 
     def test_invalid_timestamps_and_negative_durations_are_not_dropped_silently(self) -> None:
         analyzer = CongestionAnalyzer([{
@@ -121,12 +144,29 @@ class CongestionAnalyticsTests(unittest.TestCase):
             analyzer.calculate_berth_occupancy()["reason"],
         )
 
+    def test_bor_does_not_treat_port_arrival_as_berth_occupancy(self) -> None:
+        analyzer = CongestionAnalyzer(
+            [{
+                "port": "JNPT", "berth": "B1",
+                "actual_arrival": "2026-01-01T00:00:00Z",
+                "actual_departure": "2026-01-01T04:00:00Z",
+            }],
+            berth_capacities={"JNPT": 1},
+            reporting_window=("2026-01-01T00:00:00Z", "2026-01-01T08:00:00Z"),
+        )
+        result = analyzer.calculate_berth_occupancy()
+        self.assertIsNone(result["overall"])
+        self.assertIn(
+            "actual start", result["by_port"]["JNPT"]["reason"]
+        )
+
     def test_congestion_score_uses_wait_bor_and_arrival_intensity(self) -> None:
         records = [
             {
                 "port": "P",
                 "berth": "B1",
                 "actual_arrival": "2026-12-01 00:00",
+                "actual_berth_start": "2026-12-01 00:00",
                 "actual_departure": "2026-12-01 06:00",
                 "waiting_time_hours": 6.0,
             },
@@ -134,6 +174,7 @@ class CongestionAnalyticsTests(unittest.TestCase):
                 "port": "P",
                 "berth": "B2",
                 "actual_arrival": "2026-12-01 06:00",
+                "actual_berth_start": "2026-12-01 06:00",
                 "actual_departure": "2026-12-01 12:00",
                 "waiting_time_hours": 6.0,
             },
@@ -279,11 +320,31 @@ class EvaluationMetricTests(unittest.TestCase):
         )
         self.assertEqual(false_positive.value, 0.0)
 
+    def test_row_precision_uses_all_raw_rows_and_json_verified_labels(self) -> None:
+        extracted = [
+            {"imo": "IMO 9876543", "eta": "2026-12-01T08:00:00Z"},
+            {"imo": "IMO 9876543", "eta": None},
+        ]
+        verified = [
+            {"imo": "9876543", "eta": "2026-12-01T08:00:00+00:00"},
+            {"imo": "9876543", "eta": "2026-12-01T09:00:00Z"},
+        ]
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as file:
+            json.dump(verified, file)
+            file.flush()
+            labels = load_verified_labels(file.name)
+        result = regex_extraction_precision(
+            extracted, labels, ground_truth_verified=True
+        )
+        self.assertEqual(result.value, 50.0)
+        self.assertEqual(result.details["total_raw_rows"], 2)
+
     def test_turnaround_metric_and_bor_metric(self) -> None:
         records = [
             {
                 "port": "P", "berth": "B1",
                 "actual_arrival": "2026-12-01 00:00",
+                "actual_berth_start": "2026-12-01 00:00",
                 "actual_departure": "2026-12-01 04:00",
             }
         ]

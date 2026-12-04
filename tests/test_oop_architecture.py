@@ -155,6 +155,104 @@ class TerminalAndScraperTests(unittest.TestCase):
         self.assertEqual(record["expected_completion"], "2026-12-02T03:45:00+00:00")
         self.assertIsNone(record["scheduled_arrival"])
 
+    def test_chennai_official_berth_allotment_fixture_fields(self) -> None:
+        html = (Path(__file__).parent / "fixtures" / "chennai_berth_allotment.html").read_text()
+        record = ChennaiScraper().parse_vessels(html)[0]
+        self.assertEqual(record["vessel_name"], "Fixture Vessel")
+        self.assertEqual(record["from_berth"], "OA")
+        self.assertEqual(record["to_berth"], "B4")
+        self.assertEqual(record["movement_type"], "Inward")
+        self.assertEqual(record["berthing_status"], "Expected")
+
+    def test_chennai_javascript_shell_reports_static_content_unavailable(self) -> None:
+        html = (Path(__file__).parent / "fixtures" / "chennai_javascript_shell.html").read_text()
+        with self.assertRaisesRegex(
+            ScrapingError, "JavaScript application shell.*not present in the static response"
+        ):
+            ChennaiScraper().parse_vessels(html)
+
+    def test_empty_chennai_http_body_has_distinct_error(self) -> None:
+        session = Mock(spec=requests.Session)
+        session.headers = {}
+        session.get.side_effect = [
+            self.mock_response(200, "User-agent: *\nAllow: /"),
+            self.mock_response(200, "", "text/html; charset=utf-8"),
+        ]
+        scraper = ChennaiScraper(
+            terminal=PortTerminal("Chennai", "Mock Terminal", 3,
+                                  "https://mock.invalid/chennai"),
+            session=session, max_retries=0, min_request_interval=0,
+        )
+        try:
+            with self.assertRaisesRegex(ScrapingError, "Empty response body.*HTTP 200"):
+                scraper.scrape()
+        finally:
+            scraper.close()
+
+    def test_robots_fetch_failure_is_distinguished_from_schedule_failure(self) -> None:
+        session = Mock(spec=requests.Session)
+        session.headers = {}
+        session.get.side_effect = requests.Timeout("robots endpoint timed out")
+        scraper = ChennaiScraper(
+            terminal=PortTerminal("Chennai", "Mock Terminal", 3,
+                                  "https://mock.invalid/chennai"),
+            session=session, max_retries=0, min_request_interval=0,
+        )
+        try:
+            with self.assertRaisesRegex(ScrapingError, "Robots check failed.*robots.txt"):
+                scraper.scrape()
+        finally:
+            scraper.close()
+
+    def test_chennai_pdf_labeled_text_fixture_fields(self) -> None:
+        text = ("Vessel Name: Fixture Vessel\nMovement Time: 03-Dec-2026 10:30\n"
+                "From Berth: OA\nTo Berth: B4\nDraft: 9.2 m\nETD: 04-Dec-2026 08:00")
+        record = ChennaiScraper().parse_report_pdf(text, "https://fixture.invalid/chennai.pdf")[0]
+        self.assertEqual(record["vessel_name"], "Fixture Vessel")
+        self.assertEqual(record["to_berth"], "B4")
+        self.assertEqual(record["draft"], "9.2 m")
+        self.assertEqual(record["scheduled_departure"], "2026-12-04T02:30:00+00:00")
+        self.assertEqual(record["movement_time"], "2026-12-03T05:00:00+00:00")
+        self.assertEqual(record["source_url"], "https://fixture.invalid/chennai.pdf")
+
+    def test_chennai_pdf_berth_start_is_not_port_arrival_or_departure(self) -> None:
+        text = ("Vessel Name: Fixture Vessel\nBerth: B1\n"
+                "Berthed on: 01-Dec-2026 08:00\n"
+                "Expected Completion: 02-Dec-2026 08:00")
+        record = ChennaiScraper().parse_report_pdf(
+            text, "https://fixture.invalid/report.pdf"
+        )[0]
+        self.assertEqual(record["actual_berth_start"], "2026-12-01T02:30:00+00:00")
+        self.assertIsNone(record["actual_arrival"])
+        self.assertIsNone(record["actual_departure"])
+        self.assertEqual(record["expected_completion"], "2026-12-02T02:30:00+00:00")
+        self.assertEqual(record["field_observation_types"]["expected_completion"], "scheduled")
+        self.assertEqual(record["field_observation_types"]["actual_berth_start"], "actual")
+
+    def test_chennai_pdf_validates_rows_and_only_explicit_port_arrival(self) -> None:
+        text = ("Vessel Name: Valid Ship\nActual Arrival: 01-Dec-2026 07:00\n"
+                "Berthed on: 01-Dec-2026 08:00\nDraft: 10 ft\n\n"
+                "Vessel Name: Invalid Ship\nDraft: -2 m")
+        records = ChennaiScraper().parse_report_pdf(
+            text, "https://fixture.invalid/report.pdf"
+        )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["actual_arrival"], "2026-12-01T01:30:00+00:00")
+        self.assertEqual(records[0]["draft"], "3.048 m")
+
+    def test_jnpa_status_pdf_text_fixture_fields(self) -> None:
+        scraper = JNPTScraper()
+        text = ("Terminal  Berth No  Via No  Vessel Name  Cargo-Commodity  "
+                "Berthed on  Expected Completion\n"
+                "NSFT  CB-01  12A  Fixture Vessel  Containers  "
+                "01/12/2026 11:06  02/12/2026 03:45")
+        record = scraper.parse_status_report(text, "https://fixture.invalid/report.pdf")[0]
+        self.assertEqual(record["terminal_name"], "NSFT")
+        self.assertEqual(record["vessel_name"], "Fixture Vessel")
+        self.assertEqual(record["voyage_number"], "12A")
+        self.assertEqual(record["cargo"], "Containers")
+        self.assertEqual(record["actual_berth_start"], "2026-12-01T05:36:00+00:00")
+
     def test_robots_disallow_is_respected(self) -> None:
         session = Mock(spec=requests.Session)
         session.headers = {}
@@ -169,7 +267,7 @@ class TerminalAndScraperTests(unittest.TestCase):
             min_request_interval=0,
         )
         try:
-            with self.assertRaises(ScrapingError):
+            with self.assertRaisesRegex(ScrapingError, "robots.txt disallows scraping"):
                 scraper.scrape()
             self.assertEqual(scraper.request_metrics["attempted_requests"], 1)
             session.get.assert_called_once()
@@ -221,7 +319,7 @@ class TerminalAndScraperTests(unittest.TestCase):
             min_request_interval=0,
         )
         try:
-            with self.assertRaises(ScrapingError):
+            with self.assertRaisesRegex(ScrapingError, "HTTP request failed.*status 403"):
                 scraper.scrape()
             self.assertEqual(scraper.request_metrics["attempted_requests"], 2)
             self.assertEqual(scraper.request_metrics["successful_requests"], 1)

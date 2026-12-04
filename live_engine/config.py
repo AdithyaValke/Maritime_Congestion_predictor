@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
@@ -22,10 +22,22 @@ class PortSource:
     endpoint: str | None
     berth_capacity: int | None = None
     timezone: str = "Asia/Kolkata"
+    status_report_endpoint: str | None = None
+    port_id: str | None = None
+    country: str = "India"
+    port_code: str | None = None
+    scraper_class: str | None = None
+    enabled_for_collection: bool = True
+    discovery_url: str | None = None
+    configuration_status: str = "configured"
 
     @property
     def enabled(self) -> bool:
         """Whether an endpoint is configured."""
+        return bool(self.enabled_for_collection and self.endpoint and self.endpoint.strip())
+
+    @property
+    def configured(self) -> bool:
         return bool(self.endpoint and self.endpoint.strip())
 
 
@@ -43,6 +55,9 @@ class LiveConfig:
     storage_dir: Path = PROJECT_ROOT
     dashboard_refresh_seconds: int = 30
     log_dir: Path = PROJECT_ROOT / "logs"
+    ais_endpoint: str | None = None
+    ais_token: str | None = field(default=None, repr=False)
+    ais_provider: str = "generic"
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:
@@ -80,21 +95,56 @@ def load_config(
         raise ValueError("The 'ports' config entry must be an object")
     sources: dict[str, PortSource] = {}
     defaults = {
-        "JNPT": ("JNPA public daily berthing report", "JNPT_SCHEDULE_URL"),
-        "Chennai": ("Chennai Port public schedule", "CHENNAI_SCHEDULE_URL"),
+        "jnpt": ("JNPT", "India", "INNSA", "JNPA public daily berthing report", "JNPT_SCHEDULE_URL", "JNPTScraper", True),
+        "chennai": ("Chennai", "India", "INMAA", "Chennai Port public schedule", "CHENNAI_SCHEDULE_URL", "ChennaiScraper", True),
+        "paradip": ("Paradip", "India", None, "Paradip Port Authority Daily Traffic Report", "PARADIP_SCHEDULE_URL", "ParadipScraper", True),
     }
-    for key, (fallback_terminal, env_key) in defaults.items():
-        item = ports.get(key, {})
+    configured_items = {str(k).casefold(): v for k, v in ports.items()}
+    for key, (fallback_name, fallback_country, fallback_code, fallback_terminal, env_key, scraper_name, enabled_default) in defaults.items():
+        item = configured_items.get(key, {})
         if not isinstance(item, dict):
-            raise ValueError(f"Port configuration for {key} must be an object")
+            raise ValueError(f"Port configuration for {fallback_name} must be an object")
         endpoint = env.get(env_key, item.get("url"))
         capacity = item.get("berth_capacity")
-        sources[key.casefold()] = PortSource(
-            port=str(item.get("port_name", key)),
+        sources[key] = PortSource(
+            port=str(item.get("port_name", fallback_name)),
             terminal_name=str(item.get("terminal_name", fallback_terminal)),
             endpoint=str(endpoint).strip() if endpoint else None,
             berth_capacity=int(capacity) if capacity is not None else None,
             timezone=str(item.get("timezone", "Asia/Kolkata")),
+            status_report_endpoint=(str(item.get("status_report_url")).strip()
+                                   if item.get("status_report_url") else None),
+            port_id=str(item.get("id", key)),
+            country=str(item.get("country", fallback_country)),
+            port_code=str(item.get("port_code", fallback_code)) if item.get("port_code", fallback_code) else None,
+            scraper_class=item.get("scraper_class", scraper_name),
+            enabled_for_collection=bool(item.get("enabled", enabled_default)),
+            discovery_url=item.get("discovery_url"),
+            configuration_status=str(item.get(
+                "configuration_status", "configured" if endpoint else "not_configured"
+            )),
+        )
+    # Configured future registrations are retained centrally even before a
+    # scraper class is supplied; they remain inactive until both are present.
+    for key, item in configured_items.items():
+        if key in sources:
+            continue
+        if not isinstance(item, dict):
+            raise ValueError(f"Port configuration for {key} must be an object")
+        endpoint = item.get("url")
+        sources[key] = PortSource(
+            port=str(item.get("port_name", key.title())),
+            terminal_name=str(item.get("terminal_name", "Public port schedule")),
+            endpoint=str(endpoint).strip() if endpoint else None,
+            berth_capacity=int(item["berth_capacity"]) if item.get("berth_capacity") is not None else None,
+            timezone=str(item.get("timezone", "Asia/Kolkata")),
+            port_id=str(item.get("id", key)),
+            country=str(item.get("country", "Unknown")),
+            port_code=str(item["port_code"]) if item.get("port_code") else None,
+            scraper_class=item.get("scraper_class"),
+            enabled_for_collection=bool(item.get("enabled", False)),
+            discovery_url=item.get("discovery_url"),
+            configuration_status=str(item.get("configuration_status", "not_configured")),
         )
 
     def value(name: str, key: str, cast: type, default: object) -> object:
@@ -136,6 +186,9 @@ def load_config(
             "dashboard_refresh_seconds", int, 30
         )),
         log_dir=log_dir,
+        ais_endpoint=(env.get("AIS_API_URL") or "").strip() or None,
+        ais_token=(env.get("AIS_API_TOKEN") or "").strip() or None,
+        ais_provider=(env.get("AIS_API_PROVIDER") or "generic").strip().casefold(),
     )
     if result.interval_seconds < 30:
         raise ValueError("Scrape interval must be at least 30 seconds")

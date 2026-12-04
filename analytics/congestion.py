@@ -215,8 +215,8 @@ class CongestionAnalyzer:
 
         Occupancy is ``sum(occupied hours after merging intervals per berth)``.
         Available berth hours are ``configured berth capacity * window hours``.
-        ``berth_start``/``actual_berth_start`` is preferred; legacy
-        ``actual_arrival`` is used as the start when no berth-start field exists.
+        ``actual_berth_start``/``berth_start`` is required; arrival at port does
+        not establish berth occupancy.
         The end is ``actual_berth_end``/``berth_end`` when present, otherwise
         ``actual_departure``.
         """
@@ -235,7 +235,7 @@ class CongestionAnalyzer:
         window_hours = (window_end - window_start).total_seconds() / 3600
         start_columns = [
             column
-            for column in ("actual_berth_start", "berth_start", "actual_arrival")
+            for column in ("actual_berth_start", "berth_start")
             if column in self.df
         ]
         end_columns = [
@@ -282,15 +282,30 @@ class CongestionAnalyzer:
                 starts = starts.fillna(self._datetime_column(selected, column))
             for column in end_columns:
                 ends = ends.fillna(self._datetime_column(selected, column))
-            intervals_by_berth: dict[str, list[tuple[pd.Timestamp, pd.Timestamp]]] = {}
-            for berth, start, end in zip(selected["berth"], starts, ends):
+            # A berth label is only unique within its terminal. Missing terminal
+            # names retain the historical port/berth grouping behavior.
+            terminals = selected.get(
+                "terminal_name", pd.Series(None, index=selected.index)
+            )
+            intervals_by_berth: dict[
+                tuple[str, str | None, str], list[tuple[pd.Timestamp, pd.Timestamp]]
+            ] = {}
+            for terminal, berth, start, end in zip(
+                terminals, selected["berth"], starts, ends
+            ):
                 if pd.isna(berth) or pd.isna(start) or pd.isna(end) or start >= end:
                     continue
                 clipped_start = max(start, window_start)
                 clipped_end = min(end, window_end)
                 if clipped_start >= clipped_end:
                     continue
-                intervals_by_berth.setdefault(str(berth), []).append(
+                identity = (
+                    port,
+                    None if pd.isna(terminal) or not str(terminal).strip()
+                    else str(terminal).strip(),
+                    str(berth).strip(),
+                )
+                intervals_by_berth.setdefault(identity, []).append(
                     (clipped_start, clipped_end)
                 )
             if not intervals_by_berth:

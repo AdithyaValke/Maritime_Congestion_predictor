@@ -7,15 +7,41 @@
   "dashboard_refresh_seconds": 30,
   "ports": {
     "JNPT": {
+      "id": "jnpt",
       "port_name": "JNPT",
+      "country": "India",
+      "port_code": "INNSA",
+      "scraper_class": "JNPTScraper",
+      "enabled": true,
+      "configuration_status": "configured",
       "terminal_name": "JNPA public daily berthing report",
       "url": "https://www.jnport.gov.in/page/daily-berthing-report/M2VlS0pwUXZ3akhSV0E0RDFUVlhxQT09",
+      "status_report_url": "https://www.jnport.gov.in/page/jnpa-daily-status-report-/UzRnRVNDdXAzUHlmcm5jbGM3dHVPdz09",
       "timezone": "Asia/Kolkata"
     },
     "Chennai": {
+      "id": "chennai",
       "port_name": "Chennai",
+      "country": "India",
+      "port_code": "INMAA",
+      "scraper_class": "ChennaiScraper",
+      "enabled": false,
+      "configuration_status": "source_unverified",
       "terminal_name": "Chennai Port public schedule",
-      "url": "",
+      "url": "https://www.chennaiport.gov.in/daily-birth-allotment-details",
+      "timezone": "Asia/Kolkata"
+    },
+    "Paradip": {
+      "id": "paradip",
+      "port_name": "Paradip",
+      "country": "India",
+      "port_code": null,
+      "terminal_name": "Paradip Port Authority Daily Traffic Report",
+      "discovery_url": "https://paradipport.gov.in/traffic/",
+      "scraper_class": "ParadipScraper",
+      "enabled": true,
+      "configuration_status": "configured",
+      "url": "https://paradipport.gov.in/traffic/",
       "timezone": "Asia/Kolkata"
     }
   }

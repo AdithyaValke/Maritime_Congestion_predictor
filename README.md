@@ -4,16 +4,22 @@
 
 This Python project demonstrates a modular workflow for collecting publicly
 available port schedule tables, normalizing vessel calls, retaining historical
-snapshots, and analyzing port congestion indicators. It supports JNPT and
-Chennai scraper classes, JSON and PyArrow Parquet storage, Pandas/NumPy
+snapshots, and analyzing port congestion indicators. It supports JNPT, Chennai,
+and Paradip scraper classes, JSON and PyArrow Parquet storage, Pandas/NumPy
 analytics, a leakage-aware historical waiting-time baseline, evaluation
 helpers, and a Streamlit dashboard.
 
-The supplied JSON records and HTML fixtures are demonstration data. JNPA's
-official Daily Berthing Report is configured as a live static-HTML source;
-Chennai remains unconfigured because the official vessel-position report found
-during review is distributed as PDF. Neither endpoint has been exercised by
-this project's live scraper, and no AIS feed or authoritative ground truth is
+The supplied JSON records and HTML fixtures are demonstration data. The
+official JNPA Daily Berthing Report and Daily Status Report PDF were retrieved
+and parsed in a robots-aware live verification on 2026-12-03. That run saved 13
+new PDF observations; the history then contained 14 stored snapshots. The
+Paradip's official daily traffic reports dated 2026-11-28, 2026-12-01, and
+2026-12-03 were downloaded and parsed during source verification. Paradip is
+enabled for collection. A controlled collector run on 2026-12-04 saved 26
+observations from the 2026-12-03 report in one live JSON/Parquet snapshot.
+Chennai scraper/parser exists, but Chennai is not live-verified. Collection is
+disabled until an official, accessible schedule source is verified. No AIS provider
+endpoint or credentials, nor manually verified extraction labels, are
 included.
 
 ## Problem statement
@@ -27,8 +33,8 @@ missing evidence visible.
 ## Objectives
 
 - Model vessel calls and terminal configurations with validation.
-- Provide polymorphic JNPT and Chennai scrapers for configured static HTML
-  schedules.
+- Provide polymorphic JNPT, Chennai, and Paradip scraper implementations.
+  JNPA and Paradip sources are live-verified; Chennai is fixture-tested only.
 - Extract and validate maritime identifiers and schedule values from text.
 - Preserve raw crawl snapshots and processed historical data, with manifest,
   checkpoint, and recovery support.
@@ -42,13 +48,13 @@ missing evidence visible.
 ## System architecture
 
 ```text
-Configured public HTML URL
+Configured public port source (HTML or supported PDF)
         |
         v
-BasePortScraper -> JNPTScraper / ChennaiScraper
+Port registry -> BasePortScraper -> JNPTScraper / ChennaiScraper / ParadipScraper
         |
         v
-BeautifulSoup + pandas.read_html -> normalized vessel-call records
+BeautifulSoup + pandas.read_html / pypdf -> normalized vessel observations
         |                                  |
         v                                  v
 SnapshotFileManager                 CongestionAnalyzer
@@ -61,10 +67,10 @@ checkpoint + Parquet                        |
                                 Streamlit dashboard + evaluation
 ```
 
-Scraping is only attempted when a user configures a URL. The scraper checks
-`robots.txt`, uses request timeouts/retries and a minimum delay, and supports
-static HTML tables. A JavaScript-rendered schedule or a PDF schedule is outside
-the current scraper capability and is reported as such.
+Scraping checks `robots.txt`, uses request timeouts/retries and a minimum
+delay. The existing scrapers handle static HTML tables; the JNPA Daily Status
+Report is a supported PDF source using `pypdf`. JavaScript-rendered pages and
+other unconfigured PDF report layouts are not assumed to be supported.
 
 ## Folder structure
 
@@ -118,6 +124,7 @@ raw JSON files under `data/history/`. Live status is kept per port under
 - Requests, BeautifulSoup4, Pandas `read_html`, and lxml for static HTML
 - Pandas and NumPy for data preparation and vectorized calculations
 - PyArrow for partitioned Parquet output
+- pypdf for JNPA Status Report PDF text extraction
 - Streamlit and Matplotlib for the dashboard
 - Python standard-library threads, process locks, and file controls for the
   independent scheduler (no extra scheduling dependency)
@@ -143,12 +150,38 @@ Launch the dashboard:
 streamlit run app.py
 ```
 
-The dashboard starts with the included JSON dataset. Use **Data Management**
-to load it again, generate clearly marked synthetic test data, save a
-historical snapshot, download processed CSV data, or enter a public static
-schedule URL. Confirm the website's public access terms and `robots.txt` rules
-before scraping. The **Live Monitoring** tab exposes manual collection and
-scheduler start/stop controls. Its scheduler runs in a detached process, so it
+The dashboard is one compact dark-themed page, with no tabs or sidebar navigation.
+The header contains the port and **Live / Sample / Synthetic** selectors, live
+collection status, and the last stored live update. **Live** is selected initially
+when live observations exist; otherwise **Sample** is selected and prominently
+marked as demonstration data. All main metrics, the searchable vessel table,
+up to two activity charts, and the analytics summary use the selected dataset
+and port. Fully empty table columns are hidden; partial columns and stored
+fields are retained. All displayed timestamps use UTC. Observation counts include
+repeat sightings and do not establish current occupancy. Expected completion
+is always labeled as an estimate, never an actual departure.
+
+Three collapsed sections keep advanced controls on the same page:
+
+- **Evaluation Metrics** retains all six project metrics, formulas, evidence,
+  missing-data explanations, verified-label uploads, reporting-window/capacity
+  controls, and optional prediction controls. Run the vectorization benchmark
+  on demand; it is a synthetic benchmark independent of operational data.
+- **Live Collection & Port Settings** contains active-port selection, scheduler
+  start/stop, scraping interval, manual collection, registered sources and AIS
+  status. Save active ports before starting the scheduler. Active IDs and the
+  interval are stored under `data/live_control/`; history is retained.
+- **Data Management** contains sample/synthetic controls, historical snapshots,
+  selected-data CSV/JSON exports, an explicitly labeled all-dataset archive,
+  recovery, public-schedule fetching, and optional technical diagnostics.
+
+Saved dashboard copies are marked as archives and never counted as new live
+observations. Missing analytics are explained once in **Additional analytics
+and data requirements**, without placeholder KPI cards. Demo datasets never
+serve as fallback evidence for an empty live selection.
+
+The dashboard-refresh interval remains separate from scraping cadence.
+The scheduler runs in a detached process, so it
 continues when the dashboard browser closes, provided the host remains running.
 Restart the scheduler after changing its interval.
 
@@ -186,8 +219,10 @@ python -m live_engine.scheduler --once
 to `.env` for local overrides; `.env` is ignored by Git. `JNPT_SCHEDULE_URL`
 and `CHENNAI_SCHEDULE_URL` override the configured URLs. Other settings include
 scrape interval, HTTP timeout/retries/backoff, request spacing, user agent,
-storage/log directories, and dashboard refresh interval. No credentials are
-currently required. Use credentialed sources only with explicit authorization.
+storage/log directories, and dashboard refresh interval. The verified JNPA
+pages required no credentials during the recorded run. AIS remains optional
+and requires an operator-authorized endpoint and any credentials required by
+that provider.
 
 The configured JNPT URL is the official [JNPA Daily Berthing Report](https://www.jnport.gov.in/page/daily-berthing-report/M2VlS0pwUXZ3akhSV0E0RDFUVlhxQT09).
 Its public HTML currently provides terminal, berth, vessel, berthed-on time,
@@ -196,10 +231,100 @@ schedule fields remain missing when the report does not provide them. The
 scraper will refuse access if `robots.txt` disallows it; users must also
 confirm current website terms.
 
-The [Chennai Port Authority vessel-position report](https://chennaiport.gov.in/api/static/default/vessel_report/pos.pdf)
-is published as PDF. PDF parsing is unsupported, so Chennai is unconfigured by
-default and the dashboard marks it unavailable. Configure an authorized
-static-HTML URL or API only after verifying access and parser compatibility.
+The official [Chennai Daily Berth Allotment Details](https://www.chennaiport.gov.in/daily-birth-allotment-details)
+page is present in configuration and the scraper has fixture-tested parsing
+for vessel name, movement time, from/to berth, movement type, and berthing
+status. **Collection is disabled and no live Chennai records are stored.** The
+configured URL returned a JavaScript application shell on 2026-12-04. The
+authority also advertises Daily Vessels Expected, Daily Vessels Position, and
+Vessel Position After BM PDF reports. On 2026-12-04 the tested position PDF
+paths returned HTTP 503 from the reachable non-www hostname; its `robots.txt`
+path returned HTML rather than a readable policy, while the configured www
+hostname refused connections. Indexed 2025 PDFs show berth, vessel, draft,
+arrived/berthed and ETD columns, but do not verify a current downloadable
+report or an actual departure field. Collection remains disabled until current
+access, policy, report layout, and field meanings are verified.
+
+The [Paradip traffic archive](https://paradipport.gov.in/traffic/) links official
+daily traffic PDFs. Its robots policy permits the archive and PDF paths. Reports
+from [28 November](https://www.paradipport.gov.in/uploads/2026/11/dtr2811.pdf),
+[1 December](https://www.paradipport.gov.in/uploads/2026/12/dtr0112.pdf), and
+[3 December 2026](https://www.paradipport.gov.in/uploads/2026/12/dtr0312.pdf)
+were downloaded and checked for report date, layout, and event fields. The
+scraper records vessel, berth, draft, port arrival (ARRVL), ready time (READY),
+berth start (BERTH), estimated departure (ETD/SLD column), and actual departure
+only when an explicit `SLD:` remark confirms sailing before the report's 06:00
+snapshot. The separate movement table mixes planned and past entries and is
+excluded from actual-event claims. Repeated daily observations are preserved
+raw and joined for analytics using vessel name plus exact arrival timestamp.
+No authoritative berth capacity is configured, so live BOR remains unavailable.
+
+JNPA's official [Daily Status Report page](https://www.jnport.gov.in/page/jnpa-daily-status-report-/UzRnRVNDdXAzUHlmcm5jbGM3dHVPdz09)
+is configured as an additional source. Its linked PDF is parsed with `pypdf`
+when available; failure to retrieve or parse it does not discard the Daily
+Berthing Report observation. The PDF dependency is declared in
+`requirements.txt`. In the 2026-12-03 live run, the correct `Daily_Status_...`
+PDF returned HTTP 200 and yielded 13 observations. The collection added 13
+new PDF observations; the Daily Berthing rows were duplicates and were not
+written again. The stored history contained 14 snapshots after that run.
+
+Evidence types in this repository are distinct: the 2026-12-03 JNPA fetches
+are live measurements; the 14-snapshot count includes earlier/legacy
+historical observations; `data/vessel_data.json` and generated demo records
+are demonstration data; fixture and mocked tests validate parser and adapter
+behavior only. The vectorization result is a synthetic benchmark. None of
+those demonstration/test results is live extraction precision, BOR, or wait
+prediction accuracy.
+
+## Optional AIS collection
+
+`ais.AISDataAdapter` is called by `LiveCollector` and the scheduler when
+`AIS_API_URL` is configured. AIS runs in its own scheduler worker and writes
+separate `kind=ais` snapshots, so an AIS outage does not stop port scrapes and
+port errors do not stop AIS collection. The provider URL must be supplied by
+the user; this project does not select a provider or claim live AIS operation.
+Set `AIS_API_PROVIDER` to `generic`, `aishub`, `datalastic`, or `vesselfinder`
+for provider response mapping. `AIS_API_URL` is always supplied by the
+operator; `AIS_API_TOKEN` is optional or required according to the selected
+account. The adapter normalizes available identifiers, position, speed,
+course, navigation status, draft, destination, ETA, and actual departure.
+Tests use mocked responses only; no provider is configured as a live service.
+
+## Evaluation evidence workflow
+
+For regex precision, prepare a JSON file with parser-extracted rows, manually
+verified expected values in matching order, and an explicit verification flag:
+
+```json
+{
+  "manually_verified": true,
+  "extracted": [
+    {"imo": "IMO 9876543", "eta": "2026-12-01T08:00:00+00:00"}
+  ],
+  "verified": [
+    {"imo": "9876543", "eta": "2026-12-01T08:00:00Z"}
+  ]
+}
+```
+
+Upload this JSON in the Evaluation section. Its row-list calculation is valid
+IMO+ETA records divided by total raw rows; retain the source rows and review
+record with the submitted results. The flag is an operator attestation, not
+automatic verification.
+
+After live collector runs, export the persisted request counters without
+starting another crawl:
+
+```bash
+python -m live_engine.scheduler --export-crawl-metrics reports/crawl-metrics.json
+```
+
+The export includes success/attempt counts, source URL, status and counter
+scope. The counts include `robots.txt` requests and retries, so state this
+scope when comparing with a rubric that counts unique schedule URLs.
+Dashboard evaluation identifies its selected dataset; included/synthetic data
+are demonstrations. Vectorization results are synthetic microbenchmarks and
+must not be described as live performance.
 
 Live snapshots carry source metadata (`kind=live`, port, URL, collection time)
 and each record includes `scraped_at` and `source_url`. Duplicate observations
@@ -244,26 +369,25 @@ within a crawl and written as Parquet under port/year/month partitions. The
 manifest records whether Parquet or a configured JSON fallback was actually
 written. Legacy list-shaped JSON history files remain readable.
 
-## Evaluation metrics
+## Evaluation metrics and evidence
 
 All metrics are returned as available or unavailable with a reason. No
 evaluation target or performance score is assumed by this project.
 
-1. **Crawl Success Rate** = successful HTTP fetches / total HTTP attempts × 100.
-   A scrape session's counters include `robots.txt` and retried requests.
-2. **Regex Extraction Precision** = correct extracted values / manually
-   verified extracted values × 100. The caller must explicitly provide
-   verified ground-truth labels. This is precision, not recall.
-3. **Average Turnaround Time** = mean(actual departure − actual arrival), in
-   hours, over records with both timestamps.
-4. **Berth Occupancy Ratio** = merged occupied berth-hours / (configured berth
-   capacity × reporting-window hours) × 100. Actual intervals are clipped to
-   the explicit window and overlapping intervals on the same berth are merged.
-5. **Wait-Time RMSE** = `sqrt(mean((predicted wait hours − actual wait hours)^2))`
-   on aligned finite labels.
-6. **NumPy Vectorization Speedup** = median loop runtime / median NumPy runtime
-   over repeated `time.perf_counter()` measurements on a synthetic numeric
-   workload. It is a microbenchmark, not an end-to-end application speedup.
+| Metric and formula | Current result | Data source and evidence status |
+|---|---|---|
+| **Crawl Success Rate** = successful HTTP requests / total HTTP attempts × 100 | JNPA latest collection: **4/4 = 100%**. Chennai latest attempt: **0/4 = 0%** (robots requests timed out). These are separate source runs, not a pooled score. | Live request counters. Includes robots.txt and retries; JNPA’s four successful requests covered robots check, schedule page, status page and PDF. |
+| **Regex Extraction Precision** = manually verified valid IMO+ETA rows / total raw rows × 100 | **Unavailable**; no manually verified ground-truth labels were provided. JNPA’s 13 valid rows out of 22 raw rows is extraction yield, **not precision**. | Requires source-aligned manually verified labels loaded with `evaluation.metrics.load_verified_labels()` and `ground_truth_verified=True`. |
+| **Average Turnaround Time (ATT)** = mean(actual departure − actual arrival), hours | The stored Paradip live snapshot yields **69.82 hours across 6 complete analytical calls**. A separate three-report local check yielded 125.72 hours across 17 calls. The included demonstration JSON yields 8.6 hours across 5 calls. | The live value is source-backed but limited to one stored report; none of these values establish completeness. The 8.6-hour value is demonstration data. |
+| **Berth Occupancy Ratio (BOR)** = merged occupied berth-hours / (berth capacity × reporting-window hours) × 100 | **Unavailable on live data**: verified actual berth-end/departure, configured terminal capacity and an explicit reporting window are not available together. Included JSON BOR is also unavailable because it lacks actual berth intervals. | Requires real berth intervals and capacity/window inputs. Expected completion is a schedule estimate, not an actual berth-end event. |
+| **Wait-Time RMSE** = `sqrt(mean((predicted wait hours − actual wait hours)^2))` on aligned finite labels | The stored Paradip live snapshot yields **44.11 hours RMSE on 5 chronologically scored calls**. A separate three-report local check yielded 35.15 hours on 13 predictions. | Source-backed checks on a small number of reports, not representative operational accuracy claims. The predictor uses only labels available before each prediction time. |
+| **NumPy Vectorization Speedup** = median loop runtime / median NumPy runtime | **11.27×** in the recorded run. | Synthetic one-million-value microbenchmark, five repetitions, measured 2026-12-04. Not live performance or end-to-end application speedup. |
+
+For row-list inputs, regex precision is correct manually verified IMO+ETA
+records divided by total raw rows. The legacy field-mapping input uses a
+field-level denominator. Neither mode can be reported as ground-truth
+precision without verified labels. Crawl counters include `robots.txt` and
+retries.
 
 Arrival delay is `actual_arrival − scheduled_arrival`. Waiting time is never
 substituted with arrival delay: it requires an explicit waiting-time field or
@@ -276,7 +400,7 @@ not a future forecast.
 
 | Objective | Implementation |
 |---|---|
-| OOP scraping, shared HTTP, JNPT/Chennai polymorphism | `scrapers/port_scraper.py` |
+| OOP scraping, shared HTTP, JNPT/Chennai/Paradip polymorphism | `scrapers/port_scraper.py`, `scrapers/paradip_scraper.py` |
 | Source configuration and environment overrides | `config/live_sources.json`, `.env.example`, `live_engine/config.py` |
 | Independent scheduling, controls, recovery and collection | `live_engine/scheduler.py`, `live_engine/live_collector.py` |
 | Identifier, draft, ETA and ETD extraction | `parser/regex_parser.py` |
@@ -294,24 +418,32 @@ not a future forecast.
 
 ## Limitations
 
-- JNPA's Daily Berthing Report URL is configured, but live scraper execution
-  has not been performed. Its parser is tested with a local fixture reflecting
-  the observed columns. Markup may change. Chennai is unset because the
-  official vessel-position report observed during review is PDF.
-- No AIS integration is implemented.
+- JNPA Daily Berthing and Daily Status Report were live-verified on
+  2026-12-03. The run saved 13 new PDF observations and the history contained
+  14 snapshots afterward. This is limited to the captured reports; it does not
+  establish completeness or extraction accuracy against ground truth.
+- Chennai remains disabled and unverified. Parser results in tests are
+  fixture/mock evidence only; current official PDFs could not be verified.
+- Paradip extraction is validated against three official reports and is enabled.
+  The checked reports are a small local sample, not proof of archive-wide layout
+  stability or completeness. The archive may later become inaccessible or stale.
+- Other Chennai PDF reports are not individually configured; the provider's
+  live robots policy and report access still need operational verification.
+- No AIS provider URL or credentials are supplied. The adapter and independent
+  scheduler path require an authorized provider configuration before live use.
 - MMSI validation checks nine-digit format only; it does not verify allocation
   or vessel identity. IMO validation checks its format and check digit, not an
   authoritative registry.
-- Current example data is small and lacks explicit waiting-time labels and
-  berth-start/end intervals. Wait RMSE, wait predictions, and some severity
-  results are therefore unavailable on that data. Synthetic test records are
-  useful for code-path demonstrations, not operational findings.
+- The included example JSON lacks waiting-time labels and berth-start/end
+  intervals. Paradip reports provide observed arrival-to-berth waits; the
+  three-report RMSE check is too small to establish operational accuracy.
+  Synthetic test records are useful for code-path demonstrations only.
 - Prediction is a rolling historical mean baseline. No trained machine
   learning model, real forecast accuracy, or predictive target has been
   established.
-- BOR requires the user to configure berth capacity and a reporting window.
-  Legacy actual arrival/departure timestamps serve as berth interval fallbacks;
-  these may not equal actual berth-on/berth-off times.
+- BOR requires observed berth-start data (with actual departure as a possible
+  interval end), configured berth capacity, and a reporting window. Port
+  arrival alone does not establish berth occupancy.
 - Precision requires manually verified labels. A benchmark is synthetic and
   machine-dependent.
 - The storage manager uses a process-wide Singleton. Configure its base
@@ -319,13 +451,11 @@ not a future forecast.
 
 ## Future enhancements
 
-- Add source-specific selectors or adapters for verified official schedule
-  pages, while monitoring terms, robots rules, and markup changes.
-- Integrate an authorized AIS provider and retain provenance and observation
-  timestamps.
+- Verify official source access and monitor terms, robots rules, and markup
+  changes during deployment.
+- Configure an authorized AIS provider and retain its credentials outside Git.
 - Collect verified wait labels, actual berth-on/berth-off times, terminal
   capacities, and historical snapshots at useful operational scale.
-- Add an authorized Chennai HTML/API source and monitor public report formats.
 - Compare the rolling baseline with chronological, walk-forward ML models only
   after sufficient labeled history is available.
 - Add schema versioning, data-quality summaries, and richer timezone handling

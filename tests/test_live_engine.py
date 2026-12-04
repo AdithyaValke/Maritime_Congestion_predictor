@@ -11,7 +11,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from exceptions import ScrapingError
 from live_engine.config import LiveConfig, PortSource, load_config
@@ -84,6 +84,8 @@ class LiveConfigTests(unittest.TestCase):
         config = load_config(environ={
             "MARITIME_SCRAPE_INTERVAL_SECONDS": "600",
             "CHENNAI_SCHEDULE_URL": "https://example.invalid/chennai",
+            "AIS_API_URL": "https://ais.example.invalid/vessels",
+            "AIS_API_TOKEN": "test-token",
         })
         self.assertEqual(config.interval_seconds, 600)
         self.assertTrue(config.sources["jnpt"].enabled)
@@ -91,6 +93,23 @@ class LiveConfigTests(unittest.TestCase):
             config.sources["chennai"].endpoint,
             "https://example.invalid/chennai",
         )
+        self.assertEqual(config.ais_endpoint, "https://ais.example.invalid/vessels")
+        self.assertEqual(config.ais_token, "test-token")
+
+    def test_registry_includes_verified_paradip_source(self) -> None:
+        config = load_config(environ={})
+        self.assertEqual(config.sources["jnpt"].port_id, "jnpt")
+        self.assertEqual(config.sources["chennai"].country, "India")
+        self.assertIn("paradip", config.sources)
+        self.assertTrue(config.sources["paradip"].configured)
+        self.assertTrue(config.sources["paradip"].enabled)
+        self.assertEqual(config.sources["paradip"].scraper_class, "ParadipScraper")
+
+    def test_chennai_collection_is_disabled_until_official_source_is_verified(self) -> None:
+        config = load_config(environ={})
+        self.assertFalse(config.sources["chennai"].enabled)
+        self.assertEqual(config.sources["chennai"].configuration_status,
+                         "source_unverified")
 
     def test_scheduler_cli_process_starts_reports_status_and_stops(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -154,6 +173,16 @@ class LiveConfigTests(unittest.TestCase):
                     process.terminate()
                     process.wait(timeout=5)
 
+    def test_scheduler_persists_interval_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = replace(make_config(root), interval_seconds=300)
+            settings = root / "data" / "live_control" / "scheduler_settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text(json.dumps({"interval_seconds": 900}), encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                restarted = SchedulerService(config)
+            self.assertEqual(restarted.config.interval_seconds, 900)
 
 class LiveCollectorTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -188,6 +217,72 @@ class LiveCollectorTests(unittest.TestCase):
         checkpoint = self.storage.read_checkpoint()
         self.assertEqual(checkpoint["ports"]["jnpt"]["status"], "error")
         self.assertEqual(checkpoint["ports"]["chennai"]["status"], "success")
+
+    def test_collection_uses_only_persisted_active_ports_and_keeps_history(self) -> None:
+        self.collector.save_active_ports(["chennai"])
+        scraper = MagicMock(side_effect=FakeScraper)
+        with patch.dict("live_engine.live_collector.SCRAPER_TYPES", {
+            "jnpt": scraper, "chennai": scraper,
+        }):
+            outcomes = self.collector.collect_all()
+        self.assertNotIn("jnpt", outcomes)
+        self.assertEqual(outcomes["chennai"]["status"], "success")
+        self.collector.save_active_ports(["jnpt"])
+        live = [snap for snap in self.storage.read_history()
+                if isinstance(snap.get("source"), dict)
+                and snap["source"].get("kind") == "live"]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0]["records"][0]["port"], "Chennai")
+
+    def test_unselected_and_disabled_ports_are_not_collected(self) -> None:
+        config = replace(self.config, sources={
+            **self.config.sources,
+            "paradip": PortSource(
+                "Paradip", "Port", "https://example.invalid/paradip",
+                enabled_for_collection=False,
+            ),
+        })
+        collector = LiveCollector(config, self.storage)
+        collector.save_active_ports(["chennai"])
+        with patch("live_engine.live_collector.SCRAPER_TYPES", {
+            "jnpt": MagicMock(), "chennai": MagicMock(side_effect=FakeScraper),
+            "paradip": MagicMock(),
+        }) as scraper_types:
+            outcomes = collector.collect_all()
+        self.assertEqual(set(outcomes), {"chennai", "ais"})
+        self.assertNotIn("jnpt", outcomes)
+        self.assertNotIn("paradip", outcomes)
+        scraper_types["paradip"].assert_not_called()
+
+    def test_chennai_parse_failure_does_not_interrupt_jnpt_collection(self) -> None:
+        class ChennaiParseFailure(FakeScraper):
+            def scrape(self):
+                if self.terminal.port_name == "Chennai":
+                    raise ScrapingError(
+                        "Parsing failed for Chennai schedule: JavaScript application shell"
+                    )
+                return [{
+                    "vessel_name": "LIVE JNPT TEST VESSEL",
+                    "port": "JNPT",
+                    "terminal_name": "Mock JNPT",
+                    "berth": "B-1",
+                }]
+
+        with patch.dict(
+            "live_engine.live_collector.SCRAPER_TYPES",
+            {"jnpt": ChennaiParseFailure, "chennai": ChennaiParseFailure},
+        ):
+            results = self.collector.collect_all()
+        self.assertEqual(results["jnpt"]["status"], "success")
+        self.assertEqual(results["chennai"]["status"], "error")
+        self.assertIn("Parsing failed for Chennai", results["chennai"]["message"])
+        snapshots = [
+            item for item in self.storage.read_history()
+            if isinstance(item.get("source"), dict)
+            and item["source"].get("kind") == "live"
+        ]
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0]["source"]["port"], "JNPT")
 
     def test_duplicate_business_observation_is_not_saved_twice(self) -> None:
         with patch.dict(
@@ -226,6 +321,103 @@ class LiveCollectorTests(unittest.TestCase):
         self.assertEqual(recovered["status"], "success")
         self.assertEqual(recovered["records_collected"], 4)
 
+    def test_ais_collection_persists_separately_and_survives_port_failure(self) -> None:
+        config = replace(
+            self.config,
+            ais_endpoint="https://ais.example.invalid/vessels",
+            ais_token="mock-token",
+        )
+        collector = LiveCollector(config, self.storage)
+        adapter = MagicMock()
+        adapter.__enter__.return_value = adapter
+        adapter.parse_metrics = {
+            "rows_seen": 1, "valid_records": 1, "rejected_records": 0,
+        }
+        adapter.fetch.return_value = [{
+            "vessel_name": "AIS Vessel", "port": "Port X",
+            "imo": "IMO 9876543", "mmsi": "123456789", "draft": "10 m",
+            "berth": None, "scheduled_arrival": None, "actual_arrival": None,
+            "scheduled_departure": None, "actual_departure": None,
+        }]
+        with (
+            patch.dict(
+                "live_engine.live_collector.SCRAPER_TYPES",
+                {"jnpt": FakeScraper, "chennai": FakeScraper},
+            ),
+            patch("live_engine.live_collector.AISDataAdapter", return_value=adapter) as factory,
+        ):
+            outcomes = collector.collect_all()
+        self.assertEqual(outcomes["jnpt"]["status"], "error")
+        self.assertEqual(outcomes["chennai"]["status"], "success")
+        self.assertEqual(outcomes["ais"]["status"], "success")
+        factory.assert_called_once_with(
+            endpoint=config.ais_endpoint, token="mock-token", timeout=config.timeout_seconds,
+            provider="generic",
+        )
+        ais_snapshots = [
+            row for row in self.storage.read_history()
+            if isinstance(row.get("source"), dict)
+            and row["source"].get("kind") == "ais"
+        ]
+        self.assertEqual(len(ais_snapshots), 1)
+        self.assertEqual(ais_snapshots[0]["records"][0]["imo"], "IMO 9876543")
+
+    def test_ais_provider_failure_does_not_stop_port_schedule_collection(self) -> None:
+        config = replace(self.config, ais_endpoint="https://ais.example.invalid/vessels")
+        collector = LiveCollector(config, self.storage)
+        adapter = MagicMock()
+        adapter.__enter__.return_value = adapter
+        adapter.parse_metrics = {
+            "rows_seen": 0, "valid_records": 0, "rejected_records": 0,
+        }
+        adapter.fetch.side_effect = TimeoutError("provider timed out")
+        with (
+            patch.dict(
+                "live_engine.live_collector.SCRAPER_TYPES",
+                {"jnpt": FakeScraper, "chennai": FakeScraper},
+            ),
+            patch("live_engine.live_collector.AISDataAdapter", return_value=adapter),
+        ):
+            outcomes = collector.collect_all()
+        self.assertEqual(outcomes["ais"]["status"], "error")
+        self.assertEqual(outcomes["chennai"]["status"], "success")
+
+    def test_crawl_counters_export_to_json_for_reporting(self) -> None:
+        self.collector._write_status("JNPT", {
+            "port": "JNPT", "status": "success",
+            "attempted_requests": 4, "successful_requests": 3,
+            "last_attempt_at": "2026-12-03T00:00:00Z",
+            "last_success_at": "2026-12-03T00:00:01Z",
+        })
+        export_path = self.root / "reports" / "crawl.json"
+        self.collector.export_crawl_metrics(export_path)
+        payload = json.loads(export_path.read_text(encoding="utf-8"))
+        jnpt = next(row for row in payload["ports"] if row["port"] == "JNPT")
+        self.assertEqual(jnpt["successful_fetches"], 3)
+        self.assertEqual(jnpt["total_http_attempts"], 4)
+        self.assertEqual(jnpt["crawl_success_rate_percent"], 75.0)
+
+    def test_ais_worker_runs_repeatedly_independent_of_port_workers(self) -> None:
+        service = SchedulerService(replace(self.config, interval_seconds=0.02))
+        calls: list[str] = []
+
+        def collect_ais():
+            calls.append("ais")
+            return {"status": "success"}
+
+        service.collector.collect_ais = collect_ais
+        thread = __import__("threading").Thread(
+            target=service._run_ais, daemon=True
+        )
+        thread.start()
+        deadline = time.monotonic() + 1
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        service._stop_event.set()
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+        self.assertGreaterEqual(len(calls), 2)
+
     def test_scheduler_single_instance_and_graceful_stop_request(self) -> None:
         service = SchedulerService(self.config)
         second = SchedulerService(self.config)
@@ -241,6 +433,40 @@ class LiveCollectorTests(unittest.TestCase):
                 fcntl.flock(service._lock_file.fileno(), fcntl.LOCK_UN)
                 service._lock_file.close()
                 service._lock_file = None
+
+    def test_scheduler_runtime_lists_only_persisted_active_ports(self) -> None:
+        service = SchedulerService(self.config)
+        service.collector.save_active_ports(["chennai"])
+        self.assertTrue(service.acquire_singleton_lock())
+        try:
+            runtime = json.loads(service.runtime_path.read_text(encoding="utf-8"))
+            self.assertEqual(runtime["enabled_ports"], ["chennai"])
+        finally:
+            if service._lock_file is not None:
+                import fcntl
+                fcntl.flock(service._lock_file.fileno(), fcntl.LOCK_UN)
+                service._lock_file.close()
+                service._lock_file = None
+
+    def test_scheduler_starts_only_selected_port_worker(self) -> None:
+        service = SchedulerService(self.config)
+        service.collector.save_active_ports(["jnpt"])
+        started = []
+
+        class Worker:
+            def __init__(self, *, target, args=(), name="", daemon=None):
+                self.target, self.args, self.name = target, args, name
+            def start(self):
+                started.append((self.name, self.args))
+            def join(self):
+                return None
+
+        with patch("live_engine.scheduler.configure_logging"), \
+             patch("live_engine.scheduler.signal.signal"), \
+             patch("live_engine.scheduler.Thread", Worker), \
+             patch.object(service._stop_event, "wait", return_value=True):
+            service.run()
+        self.assertEqual(started, [("scrape-jnpt", ("JNPT",))])
 
     def test_port_worker_repeats_and_stops_without_overlapping(self) -> None:
         service = SchedulerService(replace(self.config, interval_seconds=0.02))

@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
 
 import pyarrow.parquet as parquet
 
@@ -161,7 +162,7 @@ class SnapshotStorageTests(unittest.TestCase):
             [self.sample_record(vessel_name="Before interruption")]
         )
         snapshot_id = "recovered_after_crash"
-        timestamp = "2026-12-03T12:00:00+00:00"
+        timestamp = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
         metadata = {
             "snapshot_id": snapshot_id,
             "snapshot_timestamp": timestamp,

@@ -3,8 +3,9 @@
 Formulas:
 
 * Crawl success rate = successful fetches / total fetch attempts * 100.
-* Regex precision = correct extracted values / labeled extracted values * 100.
-  This requires manually verified ground-truth labels.
+* Regex precision for row mappings = valid, manually verified IMO+ETA rows /
+  total raw rows * 100. A legacy field-mapping input remains available for
+  field-level comparisons and has a different denominator.
 * Average turnaround time = mean(actual departure - actual arrival).
 * Berth occupancy ratio = occupied berth-hours / available berth-hours * 100.
 * Wait-time RMSE = sqrt(mean((predicted wait - actual wait) ** 2)).
@@ -17,10 +18,12 @@ with a reason instead of a fabricated value.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
 import math
 import re
 import statistics
 import time
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -194,6 +197,20 @@ def _equivalent(field_name: str, left: Any, right: Any) -> bool:
     )
 
 
+def load_verified_labels(path: str | Path) -> Any:
+    """Load manually reviewed JSON labels for evaluation.
+
+    The file can contain an aligned list of row mappings or a mapping matching
+    the extracted-values structure. The caller must still explicitly confirm
+    that the labels have been manually verified.
+    """
+    try:
+        with Path(path).open("r", encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not load verified labels from {path}: {exc}") from exc
+
+
 def regex_extraction_precision(
     extracted_values: Any,
     verified_ground_truth: Any,
@@ -204,6 +221,34 @@ def regex_extraction_precision(
     if not ground_truth_verified:
         return MetricResult.unavailable(
             "Manually verified ground-truth labels are required", "%"
+        )
+    if isinstance(extracted_values, (list, tuple)) and isinstance(
+        verified_ground_truth, (list, tuple)
+    ) and all(isinstance(row, Mapping) for row in extracted_values) and all(
+        isinstance(row, Mapping) for row in verified_ground_truth
+    ):
+        if len(extracted_values) != len(verified_ground_truth):
+            return MetricResult.unavailable(
+                "Ground-truth row count differs from raw row count", "%"
+            )
+        valid_rows = 0
+        for extracted, verified in zip(extracted_values, verified_ground_truth):
+            if not all(field in extracted and field in verified for field in ("imo", "eta")):
+                continue
+            if _is_missing(extracted["imo"]) or _is_missing(extracted["eta"]):
+                continue
+            if _equivalent("imo", extracted["imo"], verified["imo"]) and _equivalent(
+                "eta", extracted["eta"], verified["eta"]
+            ):
+                valid_rows += 1
+        total_rows = len(extracted_values)
+        if total_rows == 0:
+            return MetricResult.unavailable("No raw rows were supplied", "%")
+        return MetricResult(
+            (valid_rows / total_rows) * 100,
+            True,
+            unit="%",
+            details={"valid_imo_eta_records": valid_rows, "total_raw_rows": total_rows},
         )
     pairs, problems = _label_pairs(extracted_values, verified_ground_truth)
     if problems:
@@ -317,7 +362,7 @@ def wait_time_rmse(
     )
 
 
-def vectorization_speedup(size: int = 100_000, repeats: int = 5) -> MetricResult:
+def vectorization_speedup(size: int = 1_000_000, repeats: int = 5) -> MetricResult:
     """Benchmark loop vs NumPy execution and report median-time speedup.
 
     This is a synthetic deterministic microbenchmark, not an application-wide
@@ -383,7 +428,7 @@ def evaluate_all(
     berth_capacities: Mapping[str, int] | None = None,
     predicted_wait_hours: Sequence[float] | None = None,
     actual_wait_hours: Sequence[float] | None = None,
-    benchmark_size: int = 100_000,
+    benchmark_size: int = 1_000_000,
     benchmark_repeats: int = 5,
 ) -> dict[str, MetricResult]:
     """Evaluate all six metrics, marking metrics without input as unavailable."""

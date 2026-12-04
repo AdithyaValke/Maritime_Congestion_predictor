@@ -8,6 +8,7 @@ it through small files under ``data/live_control``.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import fcntl
 import json
 import logging
@@ -80,6 +81,15 @@ class SchedulerService:
 
     def __init__(self, config: LiveConfig | None = None) -> None:
         self.config = config or load_config()
+        settings_path = self.config.storage_dir / "data" / "live_control" / "scheduler_settings.json"
+        try:
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            if "MARITIME_SCRAPE_INTERVAL_SECONDS" not in os.environ:
+                interval = int(settings.get("interval_seconds", self.config.interval_seconds))
+                if interval >= 30:
+                    self.config = replace(self.config, interval_seconds=interval)
+        except (OSError, ValueError, json.JSONDecodeError, TypeError):
+            pass
         self.storage = SnapshotFileManager(base_dir=self.config.storage_dir)
         self.collector = LiveCollector(self.config, self.storage)
         self.control_dir = self.storage.data_dir / "live_control"
@@ -112,9 +122,10 @@ class SchedulerService:
             "started_at": utc_iso_now(),
             "interval_seconds": self.config.interval_seconds,
             "enabled_ports": [
-                source.port for source in self.config.sources.values()
-                if source.enabled
+                str(self.config.sources[key].port_id or key)
+                for key in self.collector.read_active_ports()
             ],
+            "ais_enabled": self.collector.ais_enabled,
         }, indent=2), encoding="utf-8")
         self.stop_file.unlink(missing_ok=True)
         return True
@@ -140,6 +151,25 @@ class SchedulerService:
             if self._stop_event.wait(self.config.interval_seconds):
                 return
 
+    def _run_ais(self) -> None:
+        """Run AIS on its own worker so provider outages cannot block ports."""
+        while not self._stop_event.is_set():
+            try:
+                result = self.collector.collect_ais()
+            except Exception as exc:
+                logger.exception("scheduled_ais_worker_error")
+                result = {"status": "error", "message": str(exc)}
+            next_run = datetime.now(timezone.utc) + timedelta(
+                seconds=self.config.interval_seconds
+            )
+            self.collector.set_ais_next_scheduled(next_run.isoformat())
+            logger.info(
+                "scheduled_ais_job_completed",
+                extra={"port": "AIS", "status": result.get("status")},
+            )
+            if self._stop_event.wait(self.config.interval_seconds):
+                return
+
     def _install_signal_handlers(self) -> None:
         def request_shutdown(_signum: int, _frame: Any) -> None:
             logger.info("scheduler_shutdown_requested")
@@ -160,8 +190,9 @@ class SchedulerService:
         )
         self._install_signal_handlers()
         now = datetime.now(timezone.utc)
-        for source in self.config.sources.values():
-            if not source.enabled:
+        active_ports = set(self.collector.read_active_ports())
+        for key, source in self.config.sources.items():
+            if not source.enabled or key not in active_ports:
                 self.collector.set_next_scheduled(source.port, None)
                 continue
             self.collector.set_next_scheduled(source.port, now.isoformat())
@@ -171,6 +202,15 @@ class SchedulerService:
                 name=f"scrape-{self.collector._key(source.port)}",
                 daemon=False,
             ))
+        if self.collector.ais_enabled:
+            self.collector.set_ais_next_scheduled(now.isoformat())
+            self._workers.append(Thread(
+                target=self._run_ais,
+                name="scrape-ais",
+                daemon=False,
+            ))
+        else:
+            self.collector.set_ais_next_scheduled(None)
         for worker in self._workers:
             worker.start()
         logger.info(
@@ -230,6 +270,7 @@ class SchedulerService:
             ),
             "started_at": runtime.get("started_at"),
             "ports": self.collector.read_status(),
+            "ais": self.collector.read_ais_status(),
         }
 
     def request_stop(self) -> bool:
@@ -254,6 +295,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--status", action="store_true", help="print scheduler and port status"
     )
     parser.add_argument(
+        "--export-crawl-metrics",
+        metavar="PATH",
+        help="export persisted per-port crawl counters as JSON without scraping",
+    )
+    parser.add_argument(
         "--stop", action="store_true", help="request graceful stop"
     )
     return parser.parse_args(argv)
@@ -264,6 +310,10 @@ def main(argv: list[str] | None = None) -> int:
     service = SchedulerService()
     if args.status:
         print(json.dumps(service.status(), indent=2, ensure_ascii=False))
+        return 0
+    if args.export_crawl_metrics:
+        path = service.collector.export_crawl_metrics(args.export_crawl_metrics)
+        print(f"Crawl counters exported to {path}")
         return 0
     if args.stop:
         message = (
