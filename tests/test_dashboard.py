@@ -115,14 +115,12 @@ class DashboardDataTests(unittest.TestCase):
             "Maritime Port Congestion Predictor",
             [element.value for element in app.title],
         )
-        self.assertEqual(len(app.tabs), 0)
-        self.assertEqual([element.value for element in app.subheader], [
-            "1. Live Port Monitoring", "2. Key Metrics", "3. Vessel Activity",
-            "4. Port Analytics", "5. Project Evaluation",
+        self.assertEqual([tab.label for tab in app.tabs], [
+            "Overview", "Vessels", "Analytics", "Evaluation", "Admin",
         ])
-        self.assertTrue({"Evaluation inputs and benchmark", "Analysis settings",
-                         "Collection and scheduler settings", "Source registry and diagnostics",
-                         "Data, exports and recovery"}.issubset(
+        self.assertEqual(len(app.sidebar.selectbox), 2)
+        self.assertTrue({"Evaluation Tools", "Analysis settings", "Collection & Scheduler",
+                         "Source registry and diagnostics", "Storage & Recovery", "Data Tools"}.issubset(
                              {element.label for element in app.expander}))
         self.assertTrue(all(not element.proto.expanded for element in app.expander))
 
@@ -230,10 +228,10 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual([(item.label, item.value) for item in app.metric if item.label == "Stored vessel observations"],
                          [("Stored vessel observations", "0")])
         self.assertEqual({item.label for item in app.metric}, {
-            "Stored vessel observations", "Recorded berth starts",
+            "Stored vessel observations", "Complete vessel calls",
             "Average Turnaround Time", "Waiting-Time Prediction RMSE",
         })
-        self.assertEqual(len(self.evaluation(app)), 6)
+        self.assertEqual(len(self.evaluation(app)), 5)
         self.assertTrue(self.button(app, "Save historical snapshot").disabled)
         self.assertIsNotNone(app.button(key="start_live_scheduler"))
         self.assertEqual(len(app.get("arrow_vega_lite_chart")), 0)
@@ -244,8 +242,8 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(app.selectbox(key="dataset").value, "Live")
         self.assertEqual(set(app.dataframe[0].value["Vessel name"]), {"Live Alpha", "Live Beta"})
         self.assertNotIn("Actual departure", app.dataframe[0].value)
-        self.assertTrue(pd.isna(app.dataframe[0].value.iloc[1]["Terminal"]))
-        self.assertEqual(next(item.value for item in app.metric if item.label == "Recorded berth starts"), "2")
+        self.assertEqual(app.dataframe[0].value.iloc[1]["Terminal"], "—")
+        self.assertEqual(next(item.value for item in app.metric if item.label == "Complete vessel calls"), "Unavailable")
         for dataset, expected_count in (("Sample", 5), ("Synthetic", 40), ("Live", 2)):
             app.selectbox(key="dataset").select(dataset).run()
             self.assertEqual(len(app.exception), 0)
@@ -307,11 +305,11 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(app.text_input(key="vessel_search").value, "")
         self.assertEqual(len(app.dataframe[0].value), 5)
 
-    def test_evaluation_preserves_six_formulas_missing_evidence_and_benchmark(self):
+    def test_evaluation_preserves_visible_formulas_missing_evidence_and_benchmark(self):
         self.add_live()
         app = self.app()
         table = self.evaluation(app).set_index("Metric")
-        self.assertEqual(set(table.index), {"Crawl Success Rate", "Regex Extraction Precision", "Average Turnaround Time",
+        self.assertEqual(set(table.index), {"Crawl Success Rate", "Average Turnaround Time",
                                            "Berth Occupancy Ratio", "Waiting-Time Prediction RMSE", "NumPy Vectorization Speedup"})
         self.assertTrue(table["Formula"].str.len().gt(10).all())
         self.assertTrue(table["Evidence type"].str.len().gt(10).all())
@@ -328,9 +326,11 @@ class DashboardIntegrationTests(unittest.TestCase):
                                      "verified": [{"imo": "1234567", "eta": "2026-12-01T08:00:00Z"}],
                                      "manually_verified": True}).encode())
         with patch("streamlit.file_uploader", return_value=payload):
-            table = self.evaluation(self.app()).set_index("Metric")
-        self.assertEqual(table.loc["Regex Extraction Precision", "Value"], "100.00 %")
-        self.assertIn("independent dataset", table.loc["Regex Extraction Precision", "Evidence type"])
+            app = self.app()
+        self.assertNotIn("Regex Extraction Precision", self.evaluation(app)["Metric"].tolist())
+        admin = next(tab for tab in app.tabs if tab.label == "Admin")
+        self.assertTrue(any("Result: 100.00 %" == item.value for item in admin.caption))
+        self.assertTrue(any("independent dataset" in item.value for item in admin.caption))
 
     def test_scheduler_selection_start_interval_and_stop(self):
         app = self.app()
@@ -414,6 +414,179 @@ class DashboardIntegrationTests(unittest.TestCase):
             app = self.app()
         self.assertTrue(any("Historical storage" in item.value for item in app.warning))
         self.assertIsNotNone(app.button(key="start_live_scheduler"))
+
+    def test_sidebar_chennai_unavailable_and_no_collection_on_reruns(self):
+        with patch("live_engine.live_collector.LiveCollector.collect_port") as collect, \
+             patch("subprocess.Popen") as process:
+            app = self.app()
+            app.selectbox(key="dataset").select("Live").run()
+            app.selectbox(key="dashboard_selected_port").select("Chennai").run()
+            self.assertTrue(app.button(key="collect_live_data").disabled)
+            self.assertTrue(any("Chennai live collection unavailable" in item.value for item in app.sidebar.caption))
+            app.run()
+            collect.assert_not_called()
+            process.assert_not_called()
+        self.assertEqual([tab.label for tab in app.tabs], ["Overview", "Vessels", "Analytics", "Evaluation", "Admin"])
+
+    def test_one_click_collects_selected_port_once_despite_reruns(self):
+        with patch("live_engine.live_collector.LiveCollector.collect_port", return_value={"port": "JNPT", "status": "success"}) as collect:
+            app = self.app()
+            app.selectbox(key="dashboard_selected_port").select("JNPT").run()
+            app.button(key="collect_live_data").click().run()
+            app.run()
+            app.text_input(key="vessel_search").set_value("test").run()
+            collect.assert_called_once_with("JNPT")
+        self.assertEqual(len(app.exception), 0)
+
+    def test_freshness_uses_success_time_not_new_snapshot_or_render_time(self):
+        self.add_live()  # A new snapshot alone must not establish collection freshness.
+        collector = LiveCollector(load_config())
+        collector._write_status("JNPT", {"status": "success", "last_success_at": "2000-01-01T00:00:00Z"})
+        app = self.app()
+        app.selectbox(key="dashboard_selected_port").select("JNPT").run()
+        self.assertTrue(any("JNPT · Stale" in item.value for item in app.warning))
+        collector._write_status("JNPT", {"status": "success", "last_success_at": pd.Timestamp.now(tz="UTC").isoformat(), "records_collected": 0})
+        app.run()
+        self.assertTrue(any("JNPT · Fresh" in item.value for item in app.success))
+        app.selectbox(key="dashboard_selected_port").select("Paradip").run()
+        self.assertTrue(any("Freshness unknown" in item.value for item in app.info))
+
+    def test_status_filter_and_missing_call_charts_are_honest(self):
+        self.add_live()
+        app = self.app()
+        self.assertTrue(app.dataframe[0].value["Status"].str.contains("At berth").all())
+        app.selectbox(key="status_filter").select("Departed").run()
+        self.assertTrue(any("No observations match" in item.value for item in app.caption))
+        self.assertTrue(any("eligible calls need valid actual port arrival" in item.value for item in app.info))
+        self.assertFalse(any("chart_timeline" in str(item.proto) for item in app.get("plotly_chart")))
+
+    def test_kpis_and_evaluation_share_backend_evidence(self):
+        from evaluation.metrics import average_turnaround_time, wait_time_rmse
+        from analytics.prediction import CongestionPredictor
+        app = self.app()
+        app.selectbox(key="dataset").select("Synthetic").run()
+        records = app.session_state.synthetic_records
+        att = average_turnaround_time(records)
+        holdout = CongestionPredictor(records).evaluate_chronological(prediction_time_column="scheduled_arrival")
+        scored = holdout["predictions"].dropna(subset=["predicted_wait_hours", "actual_wait_hours"])
+        rmse = wait_time_rmse(scored["predicted_wait_hours"], scored["actual_wait_hours"])
+        cards = {item.label: item.value for item in app.metric}
+        self.assertEqual(cards["Average Turnaround Time"], f"{att.value:.2f} h")
+        self.assertEqual(cards["Complete vessel calls"], str(att.details["valid_turnaround_records"]))
+        self.assertEqual(cards["Waiting-Time Prediction RMSE"], f"{rmse.value:.2f} h")
+        table = self.evaluation(app).set_index("Metric")
+        self.assertEqual(table.loc["Waiting-Time Prediction RMSE", "Sample size / evidence"], f"{len(scored)} scored predictions")
+        self.assertEqual(table.loc["NumPy Vectorization Speedup", "Status"], "Unavailable")
+        self.assertTrue(any("40 complete vessel calls" in item.value for item in app.caption))
+
+    def test_all_admin_actions_are_in_admin_tab(self):
+        app = self.app()
+        admin = next(tab for tab in app.tabs if tab.label == "Admin")
+        for key in ("start_live_scheduler", "stop_live_scheduler", "save_active_ports", "run_benchmark"):
+            self.assertIsNotNone(admin.button(key=key))
+        for label in ("Save historical snapshot", "Recover last successful snapshot", "Generate synthetic test data", "Load included JSON dataset"):
+            self.assertTrue(any(item.label == label for item in admin.button))
+        self.assertEqual(len(admin.get("download_button")), 3)
+        self.assertEqual(app.sidebar.button(key="collect_live_data").label, "Collect Live Data")
+
+    def test_four_analytics_charts_and_empty_states(self):
+        app = self.app()
+        app.selectbox(key="dataset").select("Synthetic").run()
+        analytics = next(tab for tab in app.tabs if tab.label == "Analytics")
+        self.assertEqual(len(analytics.get("plotly_chart")), 4)
+        self.assertTrue(any("40 eligible vessel calls" in item.value for item in analytics.caption))
+        app.selectbox(key="dataset").select("Live").run()
+        analytics = next(tab for tab in app.tabs if tab.label == "Analytics")
+        self.assertEqual(len(analytics.get("plotly_chart")), 0)
+        self.assertEqual(len(analytics.info), 4)
+        self.assertEqual(len(app.tabs), 5)
+
+    def test_ais_is_absent_even_from_admin_diagnostics(self):
+        self.manager.save_snapshot([{"vessel_name": "AIS Only"}], source={"kind": "ais", "provider": "Hidden provider"})
+        app = self.app()
+        self.checkbox(app, "Show technical diagnostics").check().run()
+        displayed = " ".join([item.value for item in app.markdown] +
+                             [item.value for item in app.caption] +
+                             [item.value for item in app.json] +
+                             [item.label for item in app.expander])
+        self.assertNotIn("ais", displayed.casefold())
+        storage = next(item for item in app.expander if item.label == "Storage & Recovery")
+        self.assertTrue(storage.dataframe[0].value.empty)
+        self.assertEqual(self.manager.read_history()[0]["source"]["kind"], "ais")
+        evaluation = next(tab for tab in app.tabs if tab.label == "Evaluation")
+        self.assertNotIn("Regex Extraction Precision", self.evaluation(app)["Metric"].tolist())
+        self.assertFalse(any("Regex Extraction Precision" in item.value for item in evaluation.markdown))
+
+
+class RedesignPresentationTests(unittest.TestCase):
+    def test_status_requires_actual_events_and_consistent_chronology(self):
+        from dashboard.presentation import vessel_statuses
+        arrival = "2026-12-01T08:00:00Z"
+        start = "2026-12-01T10:00:00Z"
+        end = "2026-12-01T12:00:00Z"
+        frame = pd.DataFrame([
+            {"scheduled_departure": end, "expected_completion": end},
+            {"actual_arrival": arrival},
+            {"actual_arrival": arrival, "berthing_status": "Waiting"},
+            {"actual_berth_start": start},
+            {"actual_departure": end},
+            {"actual_berth_start": start, "actual_berth_end": end},
+            {"actual_departure": end, "field_observation_types": {"actual_departure": "estimated"}},
+            {"actual_arrival": end, "actual_berth_start": start},
+            {"actual_departure": "bad time", "berthing_status": "Departed"},
+            {"actual_berth_start": start, "field_observation_types": {"actual_berth_start": "scheduled"}},
+        ])
+        original = frame.copy(deep=True)
+        self.assertEqual(vessel_statuses(frame).tolist(), ["Unknown", "Unknown", "Waiting", "At berth", "Departed", "Unknown", "Unknown", "Unknown", "Unknown", "Unknown"])
+        pd.testing.assert_frame_equal(frame, original)
+        self.assertTrue(vessel_statuses(pd.DataFrame()).empty)
+
+    def test_status_does_not_join_different_calls_by_name(self):
+        from dashboard.presentation import vessel_statuses
+        frame = pd.DataFrame([
+            {"vessel_name": "Alpha", "actual_berth_start": "2026-12-02"},
+            {"vessel_name": "Alpha", "actual_departure": "2026-12-01"},
+        ])
+        self.assertEqual(vessel_statuses(frame).tolist(), ["At berth", "Departed"])
+
+    def test_freshness_boundaries_unknown_and_future(self):
+        from dashboard.presentation import freshness
+        now = "2026-12-02T00:00:00Z"
+        self.assertEqual(freshness("2026-12-01T00:00:00Z", 24, now), "Fresh")
+        self.assertEqual(freshness("2026-12-01T00:00:00Z", 23, now), "Stale")
+        for value in (None, "bad date", "2026-12-03T00:00:00Z"):
+            self.assertEqual(freshness(value, 24, now), "Freshness unknown")
+
+    def test_charts_reject_estimated_events_and_missing_pairs(self):
+        from dashboard.ui_charts import berth_start_activity, waiting_distribution, terminal_turnaround, terminal_activity
+        for build in (berth_start_activity, waiting_distribution, terminal_turnaround, terminal_activity):
+            self.assertIsNone(build(pd.DataFrame()))
+        frame = pd.DataFrame([{"vessel_name": "Alpha", "port": "JNPT",
+                               "actual_berth_start": "2026-12-01T08:00:00Z",
+                               "expected_completion": "2026-12-01T10:00:00Z",
+                               "actual_departure": "2026-12-01T10:00:00Z"}])
+        self.assertIsNotNone(berth_start_activity(frame))
+        self.assertIsNone(waiting_distribution(frame))
+        self.assertIsNone(terminal_turnaround(frame))
+        frame["field_observation_types"] = [{"actual_berth_start": "estimated"}]
+        self.assertIsNone(berth_start_activity(frame))
+
+    def test_map_distinguishes_unavailable_port_configuration(self):
+        from dashboard.ui_charts import port_map
+        config = load_config(environ={})
+        figure = port_map(config.sources)
+        disabled = next(trace for trace in figure.data if trace.name == "Disabled / unavailable")
+        self.assertIn("Chennai", disabled.text)
+        self.assertEqual(disabled.marker.symbol, "x")
+
+    def test_ais_diagnostics_redact_tokens_and_url_credentials(self):
+        from dashboard.presentation import safe_diagnostics
+        value = {"api_token": "hidden", "message": "failed secret-token https://user:pass@provider.test/api?key=private",
+                 "sources": [{"source_url": "https://provider.test/api?token=secret-token"}]}
+        cleaned = json.dumps(safe_diagnostics(value, "secret-token"))
+        for secret in ("hidden", "secret-token", "user:pass", "private"):
+            self.assertNotIn(secret, cleaned)
+        self.assertIn("provider.test/api", cleaned)
 
 
 if __name__ == "__main__":

@@ -125,7 +125,7 @@ raw JSON files under `data/history/`. Live status is kept per port under
 - Pandas and NumPy for data preparation and vectorized calculations
 - PyArrow for partitioned Parquet output
 - pypdf for JNPA Status Report PDF text extraction
-- Streamlit and Matplotlib for the dashboard
+- Streamlit and Plotly for the dashboard; Matplotlib for existing static charts
 - Python standard-library threads, process locks, and file controls for the
   independent scheduler (no extra scheduling dependency)
 - Python standard library for regex parsing, JSON, HTTP-independent models,
@@ -150,35 +150,65 @@ Launch the dashboard:
 streamlit run app.py
 ```
 
-The dashboard is one compact dark-themed page, with no tabs or sidebar navigation.
-The header contains the port and **Live / Sample / Synthetic** selectors, live
-collection status, and the last stored live update. **Live** is selected initially
-when live observations exist; otherwise **Sample** is selected and prominently
-marked as demonstration data. All main metrics, the searchable vessel table,
-up to two activity charts, and the analytics summary use the selected dataset
-and port. Fully empty table columns are hidden; partial columns and stored
-fields are retained. All displayed timestamps use UTC. Observation counts include
-repeat sightings and do not establish current occupancy. Expected completion
-is always labeled as an estimate, never an actual departure.
+The dashboard uses a navy and teal theme with five tabs:
 
-Three collapsed sections keep advanced controls on the same page:
+- **Overview**: existing congestion assessment, four contextual KPI cards,
+  collection freshness per port, and a map of configured and unavailable ports.
+- **Vessels**: searchable observations with terminal, berth and status filters,
+  readable UTC timestamps, and full record/history inspection.
+- **Analytics**: interactive Plotly terminal counts, daily actual berth starts,
+  waiting-time distribution, and average turnaround by terminal, in a responsive
+  two-column layout.
+- **Evaluation**: five visible metrics, sample evidence, formulas and explicit
+  explanations for unavailable results.
+- **Admin**: Collection & Scheduler, Storage & Recovery,
+  Data Tools, and Evaluation Tools. Existing controls for source selection,
+  manual scraping, scheduling, recovery, snapshots, exports, label uploads,
+  prediction settings and on-demand benchmarks remain available here.
 
-- **Evaluation Metrics** retains all six project metrics, formulas, evidence,
-  missing-data explanations, verified-label uploads, reporting-window/capacity
-  controls, and optional prediction controls. Run the vectorization benchmark
-  on demand; it is a synthetic benchmark independent of operational data.
-- **Live Collection & Port Settings** contains active-port selection, scheduler
-  start/stop, scraping interval, manual collection, registered sources and AIS
-  status. Save active ports before starting the scheduler. Active IDs and the
-  interval are stored under `data/live_control/`; history is retained.
-- **Data Management** contains sample/synthetic controls, historical snapshots,
-  selected-data CSV/JSON exports, an explicitly labeled all-dataset archive,
-  recovery, public-schedule fetching, and optional technical diagnostics.
+IMO/ETA Regex Extraction Precision is currently unavailable due to missing
+source fields and manually verified labels, so it is hidden from the main
+Evaluation tab. Its calculation, tests and academic documentation are retained;
+label uploads and detailed results remain in Admin → Evaluation Tools.
+The dashboard no longer displays AIS controls or diagnostics. The optional
+backend adapter, collection behavior, tests and complete archive exports remain
+unchanged.
 
-Saved dashboard copies are marked as archives and never counted as new live
-observations. Missing analytics are explained once in **Additional analytics
-and data requirements**, without placeholder KPI cards. Demo datasets never
-serve as fallback evidence for an empty live selection.
+The sidebar selects the port and **Live / Demo / Synthetic** dataset, runs one
+controlled collection per click, and shows source health. Live is selected
+initially when stored live observations exist; otherwise the included Demo
+is selected. Demo and Synthetic views are prominently labeled. Chennai's live
+collection is unavailable until configured and verified; historical and demo
+records remain viewable. An empty Live selection never falls back to demo data.
+
+Use **Stale after (hours)** in the sidebar to configure freshness (default 24
+hours). Freshness uses each source's persisted `last_success_at`, including
+successful collections with no new records. Missing/future timestamps show
+"Freshness unknown". A recent collection does not guarantee a recent report.
+All displayed timestamps use UTC.
+
+Vessel status describes evidence in each stored observation, not current vessel
+location. Actual departure supports Departed; an actual berth start without an
+end/departure supports At berth. Waiting requires an explicit source waiting
+status plus actual arrival evidence and no berth/departure events. Missing or
+contradictory evidence stays Unknown. Estimated dates never establish status or
+actual berth intervals. Existing Paradip call matching still supplies analytical
+metrics without rewriting the observation table.
+
+Fully empty table columns are hidden; partial missing cells display an em dash
+without changing stored nulls. Observation counts include repeat sightings and
+do not establish congestion or occupancy. Berth starts count distinct vessel,
+port and actual berth-start events. Waiting and terminal ATT charts reuse the
+existing analytical calls (including Paradip matching) and existing formulas.
+They require actual timestamp pairs, collapse repeated call evidence, and
+exclude conflicting event pairs or terminal assignments. No incomplete records
+are joined by the chart helpers. Sample counts describe eligible calls only;
+unsupported charts show a missing-evidence explanation. Missing metrics display Unavailable. Benchmarks run only on demand.
+
+Saved dashboard copies remain archives and are never counted as new live
+observations. Map markers indicate collection configuration, not vessel activity.
+Coordinates are documented in `dashboard/ui_charts.py` and linked beneath the map
+from JNPA, Paradip Port Authority and Chennai Port Authority publications.
 
 The dashboard-refresh interval remains separate from scraping cadence.
 The scheduler runs in a detached process, so it
@@ -438,7 +468,7 @@ not a future forecast.
 | Six core metrics and availability reasons | `evaluation/metrics.py` |
 | Streamlit sections, user actions, filtering and data display | `app.py` |
 | Dashboard loading/scrape/storage orchestration | `dashboard/data_service.py` |
-| Dashboard visualizations | `dashboard/charts.py` |
+| Dashboard visualizations | `dashboard/ui_charts.py` (interactive), `dashboard/charts.py` (static) |
 | Formula details | `docs/analytics_formulas.md` |
 | Regression and integration checks | `tests/` |
 

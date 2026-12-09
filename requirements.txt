@@ -7,3 +7,5 @@ lxml>=5.3
 pyarrow>=18.0
 streamlit>=1.50
 pypdf>=5.0
+
+plotly>=6.0,<7

@@ -81,3 +81,78 @@ def activity_charts(frame: pd.DataFrame) -> list[tuple[str, pd.DataFrame, str, s
             data = daily.rename_axis("Date (UTC)").rename("Recorded starts").reset_index()
             charts.append(("Actual berth-start activity", data, "Date (UTC)", "Recorded starts"))
     return charts
+
+
+def actual_event_times(frame: pd.DataFrame, field: str) -> pd.Series:
+    """Use actual fields, respecting any explicit per-field provenance."""
+    values = frame.get(field, pd.Series(index=frame.index, dtype="object"))
+    times = pd.to_datetime(values, utc=True, errors="coerce", format="mixed")
+    if "field_observation_types" in frame:
+        valid = frame["field_observation_types"].map(
+            lambda types: not isinstance(types, dict) or types.get(field, "actual") == "actual"
+        )
+        times = times.where(valid)
+    return times
+
+
+def vessel_statuses(frame: pd.DataFrame) -> pd.Series:
+    """Describe each stored observation, never assert a vessel's current state.
+
+    No new matching is performed: historical observations retain their own
+    event evidence. Arrival alone cannot prove that a vessel is still waiting.
+    """
+    arrival = actual_event_times(frame, "actual_arrival")
+    start = actual_event_times(frame, "actual_berth_start")
+    end = actual_event_times(frame, "actual_berth_end")
+    departure = actual_event_times(frame, "actual_departure")
+    status = pd.Series("Unknown", index=frame.index, dtype="object")
+    # An explicit source waiting status plus arrival evidence is required.
+    source_status = meaningful_values(frame.get("berthing_status", pd.Series(index=frame.index, dtype=object)))
+    waiting = source_status.str.casefold().isin(["waiting", "at anchorage", "awaiting berth"])
+    status.loc[waiting & arrival.notna() & start.isna() & end.isna() & departure.isna()] = "Waiting"
+    status.loc[start.notna() & end.isna() & departure.isna()] = "At berth"
+    status.loc[departure.notna()] = "Departed"
+    # Contradictory chronology cannot support a classification.
+    invalid = ((start < arrival) | (end < start) | (departure < arrival)
+               | (departure < start) | (departure < end))
+    status.loc[invalid] = "Unknown"
+    return status
+
+
+def freshness(timestamp: Any, stale_hours: float, now: Any = None) -> str:
+    """Collection freshness uses persisted success times, never render time."""
+    timestamp = pd.to_datetime(timestamp, utc=True, errors="coerce")
+    now = pd.to_datetime(now, utc=True) if now is not None else pd.Timestamp.now(tz="UTC")
+    if pd.isna(timestamp) or timestamp > now:
+        return "Freshness unknown"
+    return "Stale" if now - timestamp > pd.Timedelta(hours=stale_hours) else "Fresh"
+
+
+def safe_diagnostics(value: Any, token: str | None = None) -> Any:
+    """Redact credentials from UI diagnostics, including URLs in error text."""
+    import re
+    from urllib.parse import urlsplit, urlunsplit
+
+    if isinstance(value, dict):
+        return {key: ("[redacted]" if any(word in key.casefold() for word in
+                     ("token", "secret", "password", "authorization", "api_key"))
+                      else safe_diagnostics(item, token)) for key, item in value.items()}
+    if isinstance(value, list):
+        return [safe_diagnostics(item, token) for item in value]
+    if not isinstance(value, str):
+        return value
+    if token:
+        value = value.replace(token, "[redacted]")
+
+    def clean_url(match):
+        try:
+            parts = urlsplit(match.group())
+            return urlunsplit((parts.scheme, parts.hostname or "", parts.path, "", ""))
+        except ValueError:
+            return "[redacted URL]"
+    return re.sub(r"https?://[^\s<>]+", clean_url, value)
+
+
+def format_time(value: Any) -> str:
+    timestamp = pd.to_datetime(value, utc=True, errors="coerce")
+    return timestamp.strftime("%d %b %Y, %H:%M UTC") if pd.notna(timestamp) else "No timestamp recorded"

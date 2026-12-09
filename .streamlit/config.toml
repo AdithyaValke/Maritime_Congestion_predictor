@@ -1,7 +1,10 @@
 [theme]
 base = "dark"
-primaryColor = "#45b8ba"
-backgroundColor = "#0d1723"
-secondaryBackgroundColor = "#152333"
-textColor = "#e6edf3"
+primaryColor = "#14B8A6"
+backgroundColor = "#0B1220"
+secondaryBackgroundColor = "#162235"
+textColor = "#F1F5F9"
 font = "sans serif"
+
+[client]
+toolbarMode = "viewer"
