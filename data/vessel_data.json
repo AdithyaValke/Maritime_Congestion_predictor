@@ -15,7 +15,7 @@
     {
         "vessel_name": "Sea Queen",
         "port": "Chennai",
-        "imo": "IMO 9123456",
+        "imo": null,
         "mmsi": "234567891",
         "draft": "10.5 m",
         "scheduled_arrival": "2026-12-01 09:00",
@@ -27,7 +27,7 @@
     {
         "vessel_name": "Blue Horizon",
         "port": "JNPT",
-        "imo": "IMO 9234567",
+        "imo": null,
         "mmsi": "345678912",
         "draft": "13.0 m",
         "scheduled_arrival": "2026-12-01 07:00",
@@ -39,7 +39,7 @@
     {
         "vessel_name": "Cargo Express",
         "port": "JNPT",
-        "imo": "IMO 9345678",
+        "imo": null,
         "mmsi": "456789123",
         "draft": "11.5 m",
         "scheduled_arrival": "2026-12-01 11:00",
@@ -51,7 +51,7 @@
     {
         "vessel_name": "Pacific Trader",
         "port": "Chennai",
-        "imo": "IMO 9456789",
+        "imo": null,
         "mmsi": "567891234",
         "draft": "14.0 m",
         "scheduled_arrival": "2026-12-01 06:00",

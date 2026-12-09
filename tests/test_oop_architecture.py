@@ -25,6 +25,17 @@ class VesselTests(unittest.TestCase):
         self.assertEqual(result["draft"], records[0]["draft"])
         self.assertEqual(result["scheduled_arrival"], records[0]["scheduled_arrival"])
 
+    def test_all_supplied_sample_vessels_pass_validation(self) -> None:
+        data_path = Path(__file__).resolve().parents[1] / "data" / "vessel_data.json"
+        records = json.loads(data_path.read_text(encoding="utf-8"))
+        vessels = [Vessel.from_dict(record) for record in records]
+        self.assertEqual(len(vessels), 5)
+        self.assertTrue(all(vessel.vessel_name and vessel.port for vessel in vessels))
+        self.assertEqual(sum(vessel.imo is None for vessel in vessels), 4)
+        for invalid_imo in ("IMO 9123456", "IMO 9234567", "IMO 9345678", "IMO 9456789"):
+            with self.subTest(imo=invalid_imo), self.assertRaises(DataValidationError):
+                Vessel(imo=invalid_imo)
+
     def test_identifiers_and_draft_are_validated(self) -> None:
         with self.assertRaises(DataValidationError):
             Vessel(imo="IMO 9876542")
