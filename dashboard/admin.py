@@ -18,6 +18,7 @@ from dashboard.data_service import (
     scrape_configured_port, terminal_capacity_form_defaults,
 )
 from dashboard.presentation import format_time as _format_time, safe_diagnostics, snapshot_kind
+from dashboard.verification_upload import CSV_COLUMNS, CSV_TEMPLATE
 from evaluation import metrics
 from exceptions import ScrapingError, StorageError
 from live_engine.config import PROJECT_ROOT
@@ -196,7 +197,12 @@ def _analysis_inputs(records: list[dict[str, Any]], config: Any, dataset: str):
 
 
 def _evaluation_tools(records):
-    upload = st.file_uploader("Upload manually verified extraction labels (JSON)", type=["json"], key="truth_upload")
+    upload = st.file_uploader("Upload manually verified extraction labels (CSV or JSON)", type=["csv", "json"], key="truth_upload")
+    st.caption("Verify each label against the original official report, not a copy of scraper output. Keep every source row in matching order; do not remove failed extractions to improve the score.")
+    st.caption("Required CSV columns: " + ", ".join(CSV_COLUMNS) + ". Optional record_note is for review notes. Set manually_verified to true only after independent review of each row.")
+    st.download_button("Download fictional verification CSV template", CSV_TEMPLATE,
+                       file_name="fictional_verification_template.csv", mime="text/csv", key="verification_template")
+    st.caption("The template contains a FICTIONAL EXAMPLE, not source evidence. Replace it with reviewed report records; its verification flag is false by default. Existing JSON uploads and legacy field mappings remain supported.")
     if st.button("Run vectorization benchmark", key="run_benchmark"):
         st.session_state.speedup = metrics.vectorization_speedup()
     prediction_date = st.date_input("Prediction date (as-of UTC)", key="prediction_date")

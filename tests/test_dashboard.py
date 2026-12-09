@@ -231,7 +231,7 @@ class DashboardIntegrationTests(unittest.TestCase):
             "Stored vessel observations", "Complete vessel calls",
             "Average Turnaround Time", "Waiting-Time Prediction RMSE",
         })
-        self.assertEqual(len(self.evaluation(app)), 5)
+        self.assertEqual(len(self.evaluation(app)), 6)
         self.assertTrue(self.button(app, "Save historical snapshot").disabled)
         self.assertIsNotNone(app.button(key="start_live_scheduler"))
         self.assertEqual(len(app.get("arrow_vega_lite_chart")), 0)
@@ -309,7 +309,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.add_live()
         app = self.app()
         table = self.evaluation(app).set_index("Metric")
-        self.assertEqual(set(table.index), {"Crawl Success Rate", "Average Turnaround Time",
+        self.assertEqual(set(table.index), {"Crawl Success Rate", "Regex Extraction Precision", "Average Turnaround Time",
                                            "Berth Occupancy Ratio", "Waiting-Time Prediction RMSE", "NumPy Vectorization Speedup"})
         self.assertTrue(table["Formula"].str.len().gt(10).all())
         self.assertTrue(table["Evidence type"].str.len().gt(10).all())
@@ -327,7 +327,10 @@ class DashboardIntegrationTests(unittest.TestCase):
                                      "manually_verified": True}).encode())
         with patch("streamlit.file_uploader", return_value=payload):
             app = self.app()
-        self.assertNotIn("Regex Extraction Precision", self.evaluation(app)["Metric"].tolist())
+        self.assertIn("Regex Extraction Precision", self.evaluation(app)["Metric"].tolist())
+        precision = self.evaluation(app).set_index("Metric").loc["Regex Extraction Precision"]
+        self.assertEqual(precision["Value"], "100.00 %")
+        self.assertEqual(precision["Sample size / evidence"], "1 verified rows · 1 matching IMO/ETA rows")
         admin = next(tab for tab in app.tabs if tab.label == "Admin")
         self.assertTrue(any("Result: 100.00 %" == item.value for item in admin.caption))
         self.assertTrue(any("independent dataset" in item.value for item in admin.caption))
@@ -393,7 +396,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(saved[0]["processed_format"], "parquet")
         app.run()
         self.assertEqual(len(app.dataframe[0].value), 1)
-        self.assertEqual(len(app.get("download_button")), 3)
+        self.assertEqual(len(app.get("download_button")), 4)
         self.button(app, "Recover last successful snapshot").click().run()
         self.assertEqual(len(app.exception), 0)
         self.assertTrue(any("Recovered" in item.value for item in app.success))
@@ -486,7 +489,7 @@ class DashboardIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(admin.button(key=key))
         for label in ("Save historical snapshot", "Recover last successful snapshot", "Generate synthetic test data", "Load included JSON dataset"):
             self.assertTrue(any(item.label == label for item in admin.button))
-        self.assertEqual(len(admin.get("download_button")), 3)
+        self.assertEqual(len(admin.get("download_button")), 4)
         self.assertEqual(app.sidebar.button(key="collect_live_data").label, "Collect Live Data")
 
     def test_four_analytics_charts_and_empty_states(self):
@@ -514,8 +517,50 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertTrue(storage.dataframe[0].value.empty)
         self.assertEqual(self.manager.read_history()[0]["source"]["kind"], "ais")
         evaluation = next(tab for tab in app.tabs if tab.label == "Evaluation")
-        self.assertNotIn("Regex Extraction Precision", self.evaluation(app)["Metric"].tolist())
-        self.assertFalse(any("Regex Extraction Precision" in item.value for item in evaluation.markdown))
+        self.assertIn("Regex Extraction Precision", self.evaluation(app)["Metric"].tolist())
+        self.assertTrue(any("Regex Extraction Precision" in item.value for item in evaluation.markdown))
+
+    def test_precision_csv_result_and_missing_evidence(self):
+        from dashboard.verification_upload import CSV_COLUMNS
+        contents = ",".join(CSV_COLUMNS) + "\n" + (
+            "1234567,2026-01-01T08:00:00Z,1234567,2026-01-01T08:00:00Z,true\n"
+            "1234567,2026-01-01T08:00:00Z,7654321,2026-01-01T08:00:00Z,true\n")
+        payload = BytesIO(contents.encode())
+        payload.name = "labels.csv"
+        with patch("streamlit.file_uploader", return_value=payload):
+            app = self.app()
+        precision = self.evaluation(app).set_index("Metric").loc["Regex Extraction Precision"]
+        self.assertEqual(precision["Value"], "50.00 %")
+        self.assertEqual(precision["Sample size / evidence"], "2 verified rows · 1 matching IMO/ETA rows")
+        app.run()  # Removing the file must also remove the previous result.
+        precision = self.evaluation(app).set_index("Metric").loc["Regex Extraction Precision"]
+        self.assertEqual(precision["Value"], "Unavailable")
+        self.assertIn("Manually verified", precision["Missing data / explanation"])
+
+    def test_invalid_upload_has_admin_error_and_unavailable_metric(self):
+        payload = BytesIO(b"extracted_imo,manually_verified\n1234567,true\n")
+        payload.name = "missing.csv"
+        with patch("streamlit.file_uploader", return_value=payload):
+            app = self.app()
+        admin = next(tab for tab in app.tabs if tab.label == "Admin")
+        self.assertTrue(any("Missing CSV columns" in item.value for item in admin.error))
+        precision = self.evaluation(app).set_index("Metric").loc["Regex Extraction Precision"]
+        self.assertEqual(precision["Value"], "Unavailable")
+        self.assertIn("verified_eta", precision["Missing data / explanation"])
+        self.assertEqual(len(app.tabs), 5)
+
+    def test_fictional_template_cannot_produce_verified_precision(self):
+        from dashboard.verification_upload import CSV_TEMPLATE
+        payload = BytesIO(CSV_TEMPLATE.encode())
+        payload.name = "fictional_verification_template.csv"
+        with patch("streamlit.file_uploader", return_value=payload):
+            app = self.app()
+        precision = self.evaluation(app).set_index("Metric").loc["Regex Extraction Precision"]
+        self.assertEqual(precision["Value"], "Unavailable")
+        admin = next(tab for tab in app.tabs if tab.label == "Admin")
+        downloads = admin.get("download_button")
+        self.assertTrue(any(item.proto.label == "Download fictional verification CSV template" for item in downloads))
+        self.assertTrue(any("FICTIONAL EXAMPLE" in item.value for item in admin.caption))
 
 
 class RedesignPresentationTests(unittest.TestCase):

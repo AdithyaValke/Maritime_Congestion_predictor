@@ -5,7 +5,6 @@ Run with ``streamlit run app.py`` after installing ``requirements.txt``.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -26,6 +25,7 @@ from dashboard.presentation import (
 )
 from dashboard.call_records import derive_paradip_calls
 from dashboard.admin import render_admin
+from dashboard.verification_upload import parse_verification_upload
 from dashboard.ui_charts import (
     terminal_activity, berth_start_activity, waiting_distribution, terminal_turnaround,
     port_map, PORT_LOCATIONS,
@@ -229,15 +229,16 @@ def _analytics(records, frame, capacities, window, dataset) -> None:
 
 def _evaluation_dashboard(records, capacities, window, dataset, selected_port, rmse, upload, config, diagnostics) -> None:
     extracted, verified, manually_verified = None, None, False
+    upload_error = None
     if upload is not None:
         try:
-            payload = json.loads(upload.getvalue())
-            if not isinstance(payload, dict):
-                raise ValueError("Expected extracted and verified objects")
+            payload = parse_verification_upload(upload.getvalue(), getattr(upload, "name", "labels.json"))
             extracted, verified = payload.get("extracted"), payload.get("verified")
             manually_verified = payload.get("manually_verified") is True
-        except (ValueError, UnicodeDecodeError) as exc:
-            st.error(f"Could not read extraction labels: {exc}")
+        except ValueError as exc:
+            upload_error = f"Could not read extraction labels: {exc}"
+            with diagnostics:
+                st.error(upload_error)
     states = LiveCollector(config).read_status()
     session_stats = st.session_state.get("crawl_evidence", {})
     stats = [session_stats.get(source.port, states.get(key, {})) for key, source in config.sources.items()
@@ -249,10 +250,11 @@ def _evaluation_dashboard(records, capacities, window, dataset, selected_port, r
         sum(value.get("successful_requests", 0) for value in stats) if stats else None,
         sum(value.get("attempted_requests", 0) for value in stats) if stats else None,
     )
-    precision = regex_extraction_precision(extracted, verified, ground_truth_verified=manually_verified)
+    precision = (MetricResult.unavailable(upload_error, "%") if upload_error else
+                 regex_extraction_precision(extracted, verified, ground_truth_verified=manually_verified))
     speedup = st.session_state.get("speedup", MetricResult.unavailable("Run the synthetic microbenchmark to measure speedup", "×"))
     precision_formula = ("Verified IMO + ETA rows / total raw rows × 100"
-                         if isinstance(extracted, list) else "Correct extracted fields / compared extracted fields × 100 (legacy field mapping)")
+                         if not isinstance(extracted, dict) else "Correct extracted fields / compared extracted fields × 100 (legacy field mapping)")
     evidence_type = "Observed live history" if dataset == "Live" else f"{dataset} demonstration"
     metrics = [
         ("Crawl Success Rate", crawl, "Successful fetches / total attempts × 100", "Latest persisted crawl per selected live port"),
@@ -262,19 +264,22 @@ def _evaluation_dashboard(records, capacities, window, dataset, selected_port, r
         ("Waiting-Time Prediction RMSE", rmse, "√mean((predicted wait − observed wait)²)", evidence_type + "; chronological holdout"),
         ("NumPy Vectorization Speedup", speedup, "Median loop time / median NumPy time", "Synthetic microbenchmark; independent of selected dataset"),
     ]
-    visible_metrics = [item for item in metrics if item[0] != "Regex Extraction Precision"]
     st.dataframe(pd.DataFrame([{
         "Metric": label, "Value": f"{metric.value:,.2f} {metric.unit or ''}" if metric.available else "Unavailable",
         "Sample size / evidence": _metric_evidence(metric),
         "Status": "Available" if metric.available else "Unavailable",
         "Formula": formula, "Evidence type": evidence, "Missing data / explanation": metric.reason or "Required inputs available",
-    } for label, metric, formula, evidence in visible_metrics]), hide_index=True, width="stretch",
+    } for label, metric, formula, evidence in metrics]), hide_index=True, width="stretch",
         column_order=["Metric", "Value", "Sample size / evidence", "Status"],
         column_config={"Metric": st.column_config.TextColumn(width=250),
                        "Sample size / evidence": st.column_config.TextColumn(width=390),
                        "Value": st.column_config.TextColumn("Result", width=140),
                        "Status": st.column_config.TextColumn(width=120)})
-    unavailable = [(label, metric.reason) for label, metric, _, _ in visible_metrics if not metric.available]
+    st.markdown("**Regex Extraction Precision** compares uploaded extractions with labels independently checked against original official reports. Do not copy scraper output into the verified fields.")
+    st.caption(f"Calculation: {precision_formula}. For row uploads, both IMO and ETA must match for a row to count as correct. The sample size comes from the uploaded evidence, independently of the selected port dataset.")
+    if not precision.available:
+        st.info(f"Regex Extraction Precision — Unavailable: {precision.reason}")
+    unavailable = [(label, metric.reason) for label, metric, _, _ in metrics if not metric.available]
     if unavailable:
         with st.expander("Why are some metrics unavailable?"):
             for label, reason in unavailable:
@@ -294,6 +299,8 @@ def _evaluation_dashboard(records, capacities, window, dataset, selected_port, r
 def _metric_evidence(metric) -> str:
     """Use sample sizes reported by the metric, not a guessed denominator."""
     details = metric.details
+    if "valid_imo_eta_records" in details:
+        return f"{details['total_raw_rows']:,} verified rows · {details['valid_imo_eta_records']:,} matching IMO/ETA rows"
     for key, label in (("valid_turnaround_records", "complete vessel calls"),
                        ("scored_predictions", "scored predictions"),
                        ("total_attempts", "HTTP attempts"),
