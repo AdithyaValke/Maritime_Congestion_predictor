@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 from typing import Any
+from urllib.parse import urlsplit
 
 import pandas as pd
 import streamlit as st
@@ -55,11 +56,26 @@ st.set_page_config(
 )
 
 
+def _app_config():
+    """Read Streamlit secrets without requiring a local secrets file."""
+    try:
+        secrets = dict(st.secrets)
+    except (FileNotFoundError, KeyError, OSError):
+        secrets = {}
+    try:
+        host = urlsplit(st.context.url).hostname or ""
+    except (AttributeError, RuntimeError, ValueError):
+        host = ""
+    return load_config(secrets=secrets, cloud_mode=host.endswith(".streamlit.app"))
+
+
 def _launch_live_scheduler(interval_seconds: int) -> None:
     """Launch the independent scheduler process without tying it to a rerun."""
+    config = _app_config()
+    if config.cloud_mode:
+        raise RuntimeError("Continuous scheduling is unavailable on Streamlit Community Cloud")
     environment = os.environ.copy()
     environment["MARITIME_SCRAPE_INTERVAL_SECONDS"] = str(interval_seconds)
-    config = load_config()
     settings_dir = config.storage_dir / "data" / "live_control"
     settings_dir.mkdir(parents=True, exist_ok=True)
     (settings_dir / "scheduler_settings.json").write_text(
@@ -98,6 +114,8 @@ def _collection_settings(config: Any) -> None:
     for failed_source, failure in (ais_state.get("source_failures") or {}).items():
         st.caption(f"{failed_source}: {failure}")
     st.markdown("**Scheduler configuration**")
+    if config.cloud_mode:
+        st.info("Continuous scheduling is local only. Use Collect Live Data for one controlled cloud run.")
     configured_sources = {
         key: source for key, source in config.sources.items() if source.enabled
     }
@@ -141,7 +159,7 @@ def _collection_settings(config: Any) -> None:
     )
     controls = st.columns(2)
     if controls[0].button(
-        "Start scheduled scraping", disabled=scheduler_status["running"] or not selected_active,
+        "Start scheduled scraping", disabled=config.cloud_mode or scheduler_status["running"] or not selected_active,
         key="start_live_scheduler",
     ):
         try:
@@ -152,7 +170,7 @@ def _collection_settings(config: Any) -> None:
         except OSError as exc:
             st.error(f"Could not start scheduler: {exc}")
     if controls[1].button(
-        "Stop scheduled scraping", disabled=not scheduler_status["running"],
+        "Stop scheduled scraping", disabled=config.cloud_mode or not scheduler_status["running"],
         key="stop_live_scheduler",
     ):
         if service.request_stop():
@@ -501,8 +519,12 @@ def _data_management(records, snapshots, manager, config, dataset) -> None:
 def main() -> None:
     """Render one dataset-scoped page with three collapsed advanced sections."""
     _initialize_state()
-    config = load_config()
-    manager = SnapshotFileManager(base_dir=config.storage_dir)
+    config = _app_config()
+    try:
+        manager = SnapshotFileManager(base_dir=config.storage_dir)
+    except (StorageError, OSError) as exc:
+        st.error(f"Live storage is unavailable at {config.storage_dir}: {exc}")
+        return
     try:
         snapshots = manager.read_history()
         st.session_state.pop("storage_error", None)
@@ -540,7 +562,12 @@ def main() -> None:
         st.session_state.synthetic_records = generate_synthetic_data()
     all_records = live if dataset == "Live" else st.session_state.sample_records if dataset == "Sample" else st.session_state.synthetic_records
     records = filter_records_by_port(all_records, selected_port)
-    states = LiveCollector(config).read_status()
+    try:
+        collector = LiveCollector(config, manager)
+        states = collector.read_status()
+    except (StorageError, OSError) as exc:
+        st.error(f"Live collection storage is unavailable at {config.storage_dir}: {exc}")
+        return
     status = " · ".join(
         f"{source.port}: " + (
             "Disabled" if not source.enabled else
@@ -555,6 +582,31 @@ def main() -> None:
     with selectors[2]:
         st.caption(status or "No registered collection source")
         st.caption(f"Last stored live observation: {_format_time(updated.max()) if not updated.empty else 'None yet'}")
+    active_ports = set(collector.read_active_ports())
+    targets = [key for key, source in config.sources.items()
+               if key in active_ports and (selected_port is None or source.port == selected_port)]
+    if st.button("Collect Live Data", key="collect_live_data", disabled=not targets):
+        with st.spinner("Collecting selected official port sources…"):
+            try:
+                results = {key: collector.collect_port(config.sources[key].port) for key in targets}
+            except Exception as exc:
+                st.session_state.collection_error = str(exc)
+            else:
+                st.session_state.pop("collection_error", None)
+                st.session_state.live_manual_results = results
+                for result in results.values():
+                    if result.get("port"):
+                        st.session_state.crawl_evidence[result["port"]] = result
+                st.session_state.pending_dataset = "Live"
+        st.rerun()
+    if config.cloud_mode:
+        st.caption("Cloud collection runs once per click. Local JSON/Parquet history may disappear when the app restarts.")
+    if st.session_state.get("collection_error"):
+        st.error(f"Live collection could not finish: {st.session_state.collection_error}")
+    for key in targets:
+        state = states.get(key, {})
+        if state.get("status") == "error":
+            st.error(f"{config.sources[key].port} collection failed: {state.get('message') or 'Unknown source error'}")
     if dataset != "Live":
         st.warning(f"DEMONSTRATION DATA — {dataset}. These records do not represent real port operations.")
     else:
@@ -591,4 +643,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    st.fragment(run_every=load_config().dashboard_refresh_seconds)(main)()
+    st.fragment(run_every=_app_config().dashboard_refresh_seconds)(main)()

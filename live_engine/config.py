@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -58,6 +59,7 @@ class LiveConfig:
     ais_endpoint: str | None = None
     ais_token: str | None = field(default=None, repr=False)
     ais_provider: str = "generic"
+    cloud_mode: bool = False
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:
@@ -77,9 +79,20 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 def load_config(
     source_file: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
+    secrets: Mapping[str, object] | None = None,
+    cloud_mode: bool = False,
 ) -> LiveConfig:
-    """Load source configuration, with environment variables taking priority."""
-    env = {**_read_dotenv(PROJECT_ROOT / ".env"), **dict(environ or os.environ)}
+    """Load JSON, optional Streamlit secrets, and environment overrides."""
+    secret_values: dict[str, str] = {}
+    if secrets:
+        section = secrets.get("maritime", {})
+        for values in (section, secrets):
+            if isinstance(values, Mapping):
+                secret_values.update({str(key): str(value) for key, value in values.items()
+                                      if isinstance(value, (str, int, float, bool))})
+    env = {**_read_dotenv(PROJECT_ROOT / ".env"), **secret_values,
+           **dict(os.environ if environ is None else environ)}
+    cloud_mode = cloud_mode or env.get("MARITIME_DEPLOYMENT", "").casefold() in {"cloud", "streamlit_cloud"}
     config_path = Path(source_file or env.get(
         "MARITIME_SOURCE_CONFIG", str(DEFAULT_SOURCE_FILE)
     ))
@@ -151,11 +164,12 @@ def load_config(
         config_value = raw.get(key, default)
         return cast(env[name]) if name in env else cast(config_value)
 
+    default_storage = Path(tempfile.gettempdir()) / "maritime_congestion_predictor" if cloud_mode else PROJECT_ROOT
     storage = Path(env.get("MARITIME_STORAGE_DIR", str(
-        raw.get("storage_dir", PROJECT_ROOT)
+        raw.get("storage_dir", default_storage)
     ))).expanduser()
     log_dir = Path(env.get("MARITIME_LOG_DIR", str(
-        raw.get("log_dir", PROJECT_ROOT / "logs")
+        raw.get("log_dir", storage / "logs" if cloud_mode else PROJECT_ROOT / "logs")
     ))).expanduser()
     result = LiveConfig(
         sources=sources,
@@ -189,6 +203,7 @@ def load_config(
         ais_endpoint=(env.get("AIS_API_URL") or "").strip() or None,
         ais_token=(env.get("AIS_API_TOKEN") or "").strip() or None,
         ais_provider=(env.get("AIS_API_PROVIDER") or "generic").strip().casefold(),
+        cloud_mode=cloud_mode,
     )
     if result.interval_seconds < 30:
         raise ValueError("Scrape interval must be at least 30 seconds")

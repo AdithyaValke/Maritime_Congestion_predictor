@@ -352,6 +352,34 @@ class DashboardIntegrationTests(unittest.TestCase):
             stop.assert_called_once()
         self.assertEqual(len(app.exception), 0)
 
+    def test_cloud_manual_collection_keeps_scheduler_off_and_shows_source_errors(self):
+        attempted = []
+
+        def collect(collector, port):
+            attempted.append(port)
+            state = {"port": port, "status": "error" if port == "JNPT" else "success",
+                     "source_url": collector.config.sources[port.casefold()].endpoint,
+                     "message": "robots.txt request failed" if port == "JNPT" else None,
+                     "attempted_requests": 1, "successful_requests": 0 if port == "JNPT" else 1}
+            collector._write_status(port, state)
+            return state
+
+        with patch.dict(os.environ, {"MARITIME_DEPLOYMENT": "cloud"}):
+            app = self.app()
+            self.assertTrue(app.button(key="start_live_scheduler").disabled)
+            self.assertFalse(app.button(key="collect_live_data").disabled)
+            with patch("live_engine.live_collector.LiveCollector.collect_port", collect), \
+                 patch("subprocess.Popen") as process:
+                app.button(key="collect_live_data").click().run()
+                process.assert_not_called()
+            self.assertEqual(len(app.exception), 0)
+            self.assertEqual(attempted, ["JNPT", "Paradip"])
+            self.assertTrue(any("JNPT collection failed: robots.txt request failed" in item.value
+                                for item in app.error))
+            self.assertTrue(any("may disappear when the app restarts" in item.value
+                                for item in app.caption))
+            self.assertEqual(self.manager.read_history(), [])
+
     def test_snapshot_save_exports_recovery_and_live_copy_provenance(self):
         self.add_live()
         app = self.app()

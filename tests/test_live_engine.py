@@ -80,6 +80,26 @@ def make_config(root: Path) -> LiveConfig:
 
 
 class LiveConfigTests(unittest.TestCase):
+    def test_cloud_secrets_configure_sources_and_temporary_storage(self) -> None:
+        config = load_config(environ={}, secrets={"maritime": {
+            "MARITIME_DEPLOYMENT": "cloud",
+            "JNPT_SCHEDULE_URL": "https://www.jnport.gov.in/from-secret",
+            "PARADIP_SCHEDULE_URL": "https://paradipport.gov.in/traffic/",
+        }})
+        self.assertTrue(config.cloud_mode)
+        self.assertEqual(config.sources["jnpt"].endpoint,
+                         "https://www.jnport.gov.in/from-secret")
+        self.assertTrue(config.sources["paradip"].enabled)
+        self.assertFalse(config.sources["chennai"].enabled)
+        self.assertEqual(config.storage_dir, Path(tempfile.gettempdir()) / "maritime_congestion_predictor")
+        self.assertEqual(config.log_dir, config.storage_dir / "logs")
+
+    def test_environment_overrides_sectioned_secrets(self) -> None:
+        config = load_config(environ={"JNPT_SCHEDULE_URL": "https://www.jnport.gov.in/from-env"},
+                             secrets={"maritime": {"JNPT_SCHEDULE_URL": "https://www.jnport.gov.in/from-secret"}})
+        self.assertEqual(config.sources["jnpt"].endpoint,
+                         "https://www.jnport.gov.in/from-env")
+
     def test_config_reads_defaults_and_environment_overrides(self) -> None:
         config = load_config(environ={
             "MARITIME_SCRAPE_INTERVAL_SECONDS": "600",
