@@ -213,6 +213,32 @@ python -m live_engine.scheduler --stop
 python -m live_engine.scheduler --once
 ```
 
+### Streamlit Community Cloud
+
+Set these root-level values in the app's **Secrets** settings (or put them
+under a `[maritime]` TOML section):
+
+```toml
+MARITIME_DEPLOYMENT = "cloud"
+JNPT_SCHEDULE_URL = "https://www.jnport.gov.in/page/daily-berthing-report/M2VlS0pwUXZ3akhSV0E0RDFUVlhxQT09"
+PARADIP_SCHEDULE_URL = "https://paradipport.gov.in/traffic/"
+```
+
+The official URLs are already defaults in `config/live_sources.json`; Secrets
+are useful for deployment overrides. After saving Secrets, reboot the app and
+select **Live** and a configured port. **Collect Live Data** runs one bounded,
+robots-aware collection for the selected active port, or for all active ports
+when **All registered ports** is selected. Source errors appear on the page.
+JNPT and Paradip are enabled by default; Chennai remains disabled. Active-port
+selection is available under **Collection and scheduler settings**.
+
+The detached scheduler is disabled in cloud mode. The cloud default storage
+directory is a writable temporary directory; JSON/Parquet files and selection
+settings there are **not guaranteed to persist** across app restarts or
+redeployments. Export needed records from the dashboard. Cloud outbound access
+to an official website must be confirmed by a collection run and its displayed
+error/status; accessibility from a local machine does not prove cloud access.
+
 ## Live source setup
 
 `config/live_sources.json` is the central configuration. Copy `.env.example`

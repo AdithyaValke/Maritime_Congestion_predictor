@@ -585,6 +585,8 @@ def main() -> None:
     active_ports = set(collector.read_active_ports())
     targets = [key for key, source in config.sources.items()
                if key in active_ports and (selected_port is None or source.port == selected_port)]
+    if not targets:
+        st.caption("No active configured source is selected. Choose JNPT or Paradip in Collection and scheduler settings.")
     if st.button("Collect Live Data", key="collect_live_data", disabled=not targets):
         with st.spinner("Collecting selected official port sources…"):
             try:
